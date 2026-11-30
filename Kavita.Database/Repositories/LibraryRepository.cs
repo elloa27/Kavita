@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoMapper;
@@ -42,7 +43,7 @@ public class LibraryRepository(DataContext context, IMapper mapper) : ILibraryRe
 
     public async Task<IList<LibraryDto>> GetLibraryDtosForUsernameAsync(string userName, CancellationToken ct = default)
     {
-        return await context.Library
+        var dtos = await context.Library
             .Include(l => l.AppUsers)
             .Include(l => l.LibraryFileTypes)
             .Include(l => l.LibraryExcludePatterns)
@@ -51,6 +52,9 @@ public class LibraryRepository(DataContext context, IMapper mapper) : ILibraryRe
             .ProjectTo<LibraryDto>(mapper.ConfigurationProvider)
             .AsSplitQuery()
             .ToListAsync(ct);
+
+        await PopulateEpubMetadataSettingsAsync(dtos, ct);
+        return dtos;
     }
 
     /// <summary>
@@ -160,7 +164,7 @@ public class LibraryRepository(DataContext context, IMapper mapper) : ILibraryRe
     /// <returns></returns>
     public async Task<IEnumerable<LibraryDto>> GetLibraryDtosAsync(CancellationToken ct = default)
     {
-        return await context.Library
+        var dtos = await context.Library
             .Include(f => f.Folders)
             .Include(l => l.LibraryFileTypes)
             .OrderBy(l => l.Name)
@@ -168,16 +172,62 @@ public class LibraryRepository(DataContext context, IMapper mapper) : ILibraryRe
             .AsSplitQuery()
             .AsNoTracking()
             .ToListAsync(ct);
+
+        await PopulateEpubMetadataSettingsAsync(dtos, ct);
+        return dtos;
     }
 
     public async Task<LibraryDto?> GetLibraryDtoByIdAsync(int libraryId, CancellationToken ct = default)
     {
-        return await context.Library
+        var dto = await context.Library
             .Include(f => f.Folders)
             .Include(l => l.LibraryFileTypes)
             .ProjectTo<LibraryDto>(mapper.ConfigurationProvider)
             .AsSplitQuery()
             .FirstOrDefaultAsync(l => l.Id == libraryId, ct);
+
+        if (dto != null)
+        {
+            await PopulateEpubMetadataSettingsAsync([dto], ct);
+        }
+
+        return dto;
+    }
+
+    private async Task PopulateEpubMetadataSettingsAsync(IList<LibraryDto> dtos, CancellationToken ct)
+    {
+        if (dtos.Count == 0 || dtos.All(d => d.Type != LibraryType.Book)) return;
+
+        var settings = await context.ServerSetting
+            .AsNoTracking()
+            .Where(s => s.Key == ServerSettingKey.EpubMetadataWriteLibraryIds
+                        || s.Key == ServerSettingKey.EpubMetadataBackupLibraryIds)
+            .ToListAsync(ct);
+
+        var writeIds = ParseLibraryIds(settings.FirstOrDefault(s => s.Key == ServerSettingKey.EpubMetadataWriteLibraryIds)?.Value);
+        var backupIds = ParseLibraryIds(settings.FirstOrDefault(s => s.Key == ServerSettingKey.EpubMetadataBackupLibraryIds)?.Value);
+
+        foreach (var dto in dtos)
+        {
+            if (dto.Type != LibraryType.Book) continue;
+            dto.WriteMetadataToEpub = writeIds.Contains(dto.Id);
+            dto.BackupEpubBeforeWrite = backupIds.Contains(dto.Id);
+        }
+    }
+
+    private static HashSet<int> ParseLibraryIds(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+
+        try
+        {
+            var list = JsonSerializer.Deserialize<List<int>>(json);
+            return list == null ? [] : list.Where(id => id > 0).ToHashSet();
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
     }
 
     public async Task<LiteLibraryDto?> GetLiteLibraryDtoByIdAsync(int libraryId, CancellationToken ct = default)

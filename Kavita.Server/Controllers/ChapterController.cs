@@ -30,7 +30,8 @@ public class ChapterController(
     ILocalizationService localizationService,
     IEventHub eventHub,
     IEntityNamingService namingService,
-    ILogger<ChapterController> logger)
+    ILogger<ChapterController> logger,
+    IEpubMetadataWriter? epubMetadataWriter = null)
     : BaseApiController
 {
 
@@ -487,6 +488,7 @@ public class ChapterController(
         }
 
         await unitOfWork.CommitAsync(ct);
+        epubMetadataWriter?.EnqueueChapterMetadataWrite(chapter.Id);
 
         return Ok(await unitOfWork.ChapterRepository.GetChapterDtoAsync(chapter.Id, UserId, ct));
     }

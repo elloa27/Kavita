@@ -83,6 +83,8 @@ public static class ApplicationServiceExtensions
         services.AddScoped<IFolderValidationService, FolderValidationService>();
         services.AddScoped<IProcessSeries, ProcessSeries>();
         services.AddScoped<IMetadataService, MetadataService>();
+        services.AddScoped<IEpubMetadataSettingsService, EpubMetadataSettingsService>();
+        services.AddScoped<IEpubMetadataWriter, EpubMetadataWriter>();
         services.AddScoped<IWordCountAnalyzerService, WordCountAnalyzerService>();
         services.AddScoped<IFolderWatchService, FolderWatchService>();
         services.AddSingleton<IMountDetectorService, MountDetectorService>();

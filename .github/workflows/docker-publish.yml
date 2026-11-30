@@ -1,0 +1,110 @@
+name: Build and Publish Docker Image (GHCR)
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  KEPUBIFY_URL: "https://github.com/pgaskin/kepubify/releases/download/v4.0.4/kepubify-linux-64bit"
+  KEPUBIFY_SHA256: "37d7628d26c5c906f607f24b36f781f306075e7073a6fe7820a751bb60431fc5"
+
+jobs:
+  build-and-push:
+    name: Build Kavita & Push to ghcr.io
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Build Angular Web UI
+        working-directory: UI/Web
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run prod
+
+      - name: Copy Web UI bundle to Kavita.Server/wwwroot
+        run: |
+          rm -rf Kavita.Server/wwwroot
+          mkdir -p Kavita.Server/wwwroot
+          cp -r UI/Web/dist/browser/* Kavita.Server/wwwroot/
+
+      - name: Restore & Run Epub Metadata Unit Tests
+        run: |
+          dotnet restore Kavita.sln
+          dotnet test Kavita.Services.Tests/Kavita.Services.Tests.csproj --no-restore -c Release --filter "FullyQualifiedName~EpubMetadata"
+
+      - name: Publish Kavita Server (linux-x64) & Package Tarball
+        run: |
+          set -euxo pipefail
+          STAGE_DIR="_stage/Kavita"
+          rm -rf _stage _output
+          mkdir -p "$STAGE_DIR" _output
+
+          dotnet publish Kavita.Server/Kavita.Server.csproj \
+            -c Release \
+            -r linux-x64 \
+            --self-contained true \
+            -o "$STAGE_DIR"
+
+          mv "$STAGE_DIR/Kavita.Server" "$STAGE_DIR/Kavita"
+          chmod +x "$STAGE_DIR/Kavita"
+
+          cp INSTALL.txt "$STAGE_DIR/README.txt"
+          cp LICENSE "$STAGE_DIR/LICENSE.txt"
+          mkdir -p "$STAGE_DIR/config"
+          cp Kavita.Server/config/appsettings.json "$STAGE_DIR/config/appsettings-init.json"
+
+          rm -rf "$STAGE_DIR/BuildHost-net472" \
+                 "$STAGE_DIR/BuildHost-netcore" \
+                 "$STAGE_DIR/bin" \
+                 "$STAGE_DIR/config/cache-long"
+
+          curl -fsSL "$KEPUBIFY_URL" -o "$STAGE_DIR/kepubify"
+          echo "${KEPUBIFY_SHA256}  $STAGE_DIR/kepubify" | sha256sum -c -
+          chmod +x "$STAGE_DIR/kepubify"
+
+          tar czf _output/kavita-linux-x64.tar.gz -C _stage Kavita
+          ls -lh _output/kavita-linux-x64.tar.gz
+
+      - name: Lowercase repository owner for GHCR
+        id: owner
+        run: |
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=${OWNER_LC}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.owner.outputs.name }}/kavita:latest
+            ghcr.io/${{ steps.owner.outputs.name }}/kavita:sha-${{ github.sha }}

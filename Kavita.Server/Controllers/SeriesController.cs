@@ -48,7 +48,8 @@ public class SeriesController(
     ILocalizationService localizationService,
     IExternalMetadataService externalMetadataService,
     IHostEnvironment environment,
-    IImageFileService imageFileService)
+    IImageFileService imageFileService,
+    IEpubMetadataWriter? epubMetadataWriter = null)
     : BaseApiController
 {
     private readonly IEasyCachingProvider _externalSeriesCacheProvider = cachingProviderFactory.GetCachingProvider(EasyCacheProfiles.KavitaPlusExternalSeries);
@@ -267,6 +268,8 @@ public class SeriesController(
         {
             return BadRequest(await localizationService.TranslateAsync(UserId, "generic-series-update"));
         }
+
+        epubMetadataWriter?.EnqueueSeriesMetadataWrite(series.Id, includeSeriesMetadata: false);
 
         if (resetCover)
         {

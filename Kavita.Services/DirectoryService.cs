@@ -38,6 +38,7 @@ public class DirectoryService : IDirectoryService
     public string LongTermCacheDirectory { get; }
     public string EpubFontDirectory { get; }
     public string BackupDirectory { get; }
+    public string EpubBackupDirectory { get; }
     public string DebugExportDirectory { get; }
 
     private readonly ILogger<DirectoryService> _logger;
@@ -82,6 +83,7 @@ public class DirectoryService : IDirectoryService
         ExistOrCreate(EpubFontDirectory);
         BackupDirectory = FileSystem.Path.Join(Directory.GetCurrentDirectory(), "config", "backups");
         ExistOrCreate(BackupDirectory);
+        EpubBackupDirectory = FileSystem.Path.Join(ConfigDirectory, "epub-backups");
         DebugExportDirectory = FileSystem.Path.Join(FileSystem.Directory.GetCurrentDirectory(), "config", "debug-exports");
         ExistOrCreate(DebugExportDirectory);
         MigrationDirectory = FileSystem.Path.Join(FileSystem.Directory.GetCurrentDirectory(), "config", "migrations");

@@ -87,6 +87,14 @@ public sealed record LibraryDto : LiteLibraryDto, IHasCoverImageDto
     /// <inheritdoc cref="Library.MetadataProvider"/>
     [EnumDataType(typeof(MetadataProvider))]
     public MetadataProvider MetadataProvider { get; init; }
+    /// <summary>
+    /// Should metadata edits in Kavita be written back to epub OPF files (Book libraries only)
+    /// </summary>
+    public bool WriteMetadataToEpub { get; set; } = false;
+    /// <summary>
+    /// Should original epub files be backed up to config/epub-backups/ before first metadata write
+    /// </summary>
+    public bool BackupEpubBeforeWrite { get; set; } = false;
 
     public bool HasCoverImage { get; set; }
 }

@@ -43,6 +43,7 @@ public interface IDirectoryService
     string AssetsDirectory { get; }
     string EpubFontDirectory { get; }
     string BackupDirectory { get; }
+    string EpubBackupDirectory { get; }
     string DebugExportDirectory { get; }
 
     /// <summary>

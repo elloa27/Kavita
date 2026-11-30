@@ -44,15 +44,18 @@ public class UploadController : BaseApiController
     private readonly IUrlValidationService _urlValidationService;
     private readonly IImageFileService _imageFileService;
     private readonly ICompositeCoverService _compositeCoverService;
+    private readonly IEpubMetadataWriter? _epubMetadataWriter;
 
     /// <inheritdoc />
     public UploadController(IUnitOfWork unitOfWork, ILogger<UploadController> logger,
         ITaskScheduler taskScheduler, IDirectoryService directoryService, IReadingListService readingListService,
         ILocalizationService localizationService, IUrlValidationService urlValidationService,
-        IImageFileService imageFileService, ICompositeCoverService compositeCoverService)
+        IImageFileService imageFileService, ICompositeCoverService compositeCoverService,
+        IEpubMetadataWriter? epubMetadataWriter = null)
     {
         _imageFileService = imageFileService;
         _compositeCoverService = compositeCoverService;
+        _epubMetadataWriter = epubMetadataWriter;
         _unitOfWork = unitOfWork;
         _logger = logger;
         _taskScheduler = taskScheduler;
@@ -410,6 +413,7 @@ public class UploadController : BaseApiController
             {
                 await _imageFileService.SetCoverAsync(chapter, source,
                     new CoverWrite(ImageOrigin.Upload, Lock: uploadCoverFileDto.LockCover), ct: ct);
+                _epubMetadataWriter?.EnqueueChapterCoverWrite(chapter.Id);
             }
             else
             {

@@ -68,4 +68,12 @@ public sealed record UpdateLibraryDto
     /// </summary>
     [Required]
     public ICollection<string> ExcludePatterns { get; init; }
+    /// <summary>
+    /// Null keeps the existing setting; only applies to Book libraries
+    /// </summary>
+    public bool? WriteMetadataToEpub { get; init; }
+    /// <summary>
+    /// Null keeps the existing setting; only applies to Book libraries
+    /// </summary>
+    public bool? BackupEpubBeforeWrite { get; init; }
 }

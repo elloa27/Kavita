@@ -193,6 +193,28 @@
             </app-setting-switch>
           </div>
 
+          @if (formGroup.type().value() === LibraryType.Book) {
+            <div class="row g-0 mt-4 mb-4">
+              <app-setting-switch [title]="t('write-metadata-to-epub-label')" [subtitle]="t('write-metadata-to-epub-tooltip')">
+                <ng-template>
+                  <div class="form-check form-switch float-end">
+                    <input type="checkbox" role="switch" [formField]="formGroup.writeMetadataToEpub" class="form-check-input">
+                  </div>
+                </ng-template>
+              </app-setting-switch>
+            </div>
+
+            <div class="row g-0 mt-4 mb-4">
+              <app-setting-switch [title]="t('backup-epub-before-write-label')" [subtitle]="t('backup-epub-before-write-tooltip')">
+                <ng-template>
+                  <div class="form-check form-switch float-end">
+                    <input type="checkbox" role="switch" [formField]="formGroup.backupEpubBeforeWrite" class="form-check-input">
+                  </div>
+                </ng-template>
+              </app-setting-switch>
+            </div>
+          }
+
           <div class="row g-0 mt-4 mb-4">
             <app-setting-item [title]="t('metadata-provider-label')" [subtitle]="t('metadata-provider-tooltip')" [canEdit]="validMetadataProviders.hasValue() && validMetadataProviders.value().length > 1">
               <ng-template #view>

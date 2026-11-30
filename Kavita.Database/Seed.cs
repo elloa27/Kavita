@@ -215,6 +215,8 @@ public static class Seed
                 new() {Key = ServerSettingKey.StatsApiHits, Value = "0"},
                 new() {Key = ServerSettingKey.EnableKobo, Value = "true"},
                 new() {Key = ServerSettingKey.EnableKepubify, Value = "true"},
+                new() {Key = ServerSettingKey.EpubMetadataWriteLibraryIds, Value = "[]"},
+                new() {Key = ServerSettingKey.EpubMetadataBackupLibraryIds, Value = "[]"},
             }.ToArray()
         ];
         Defaults.DefaultSettings = defaultSettings;

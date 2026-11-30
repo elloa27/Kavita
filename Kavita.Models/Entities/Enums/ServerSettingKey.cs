@@ -224,4 +224,14 @@ public enum ServerSettingKey
     /// </summary>
     [Description("TaskCompositeCovers")]
     TaskCompositeCovers = 46,
+    /// <summary>
+    /// JSON array of Book library IDs where metadata edits are written back into epub OPF files
+    /// </summary>
+    [Description("EpubMetadataWriteLibraryIds")]
+    EpubMetadataWriteLibraryIds = 1000,
+    /// <summary>
+    /// JSON array of Book library IDs where original epub files are backed up before writing metadata
+    /// </summary>
+    [Description("EpubMetadataBackupLibraryIds")]
+    EpubMetadataBackupLibraryIds = 1001,
 }

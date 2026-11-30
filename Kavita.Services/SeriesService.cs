@@ -43,7 +43,8 @@ public class SeriesService(
     ILogger<SeriesService> logger,
     ILocalizationService localizationService,
     IReadingListService readingListService,
-    IEntityNamingService namingService)
+    IEntityNamingService namingService,
+    IEpubMetadataWriter? epubMetadataWriter = null)
     : ISeriesService
 {
     private readonly NextExpectedChapterDto _emptyExpectedChapter = new NextExpectedChapterDto
@@ -347,6 +348,7 @@ public class SeriesService(
 
             unitOfWork.SeriesRepository.Update(series.Metadata);
             await unitOfWork.CommitAsync(ct);
+            epubMetadataWriter?.EnqueueSeriesMetadataWrite(series.Id, includeSeriesMetadata: true);
 
             // Trigger code to clean up tags, collections, people, etc
             try

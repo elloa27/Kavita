@@ -105,6 +105,8 @@ interface FormModel {
   inheritWebLinksFromFirstChapter: boolean;
   defaultLanguage: string;
   metadataProvider: MetadataProvider;
+  writeMetadataToEpub: boolean;
+  backupEpubBeforeWrite: boolean;
   excludePatterns: string[];
   folders: string[];
   fileGroupTypes: FileTypeGroup[];
@@ -168,6 +170,8 @@ export class LibrarySettingsModalComponent implements OnInit {
     manageCollections: false,
     manageReadingLists: false,
     metadataProvider: MetadataProvider.Mangabaka,
+    writeMetadataToEpub: false,
+    backupEpubBeforeWrite: false,
     name: "",
     removePrefixForSortName: false,
     type: LibraryType.Manga
@@ -179,6 +183,7 @@ export class LibrarySettingsModalComponent implements OnInit {
       const libraryType = ctx.valueOf(path.type);
       return !this.scrobbleEnabledLibraries().includes(libraryType);
     }});
+    disabled(path.backupEpubBeforeWrite, { when: (ctx) => !ctx.valueOf(path.writeMetadataToEpub) });
     validate(path.name, (ctx) => {
       const name = ctx.valueOf(path.name);
       if (this.library()?.name == name) return null;
@@ -274,6 +279,21 @@ export class LibrarySettingsModalComponent implements OnInit {
         if (!this.scrobbleEnabledLibraries().includes(libraryType)) {
           this.formGroup.allowScrobbling().value.set(false);
         }
+
+        if (libraryType !== LibraryType.Book) {
+          this.formGroup.writeMetadataToEpub().value.set(false);
+          this.formGroup.backupEpubBeforeWrite().value.set(false);
+        }
+      })
+    ).subscribe();
+
+    toObservable(this.formGroup.writeMetadataToEpub().value).pipe(
+      takeUntilDestroyed(),
+      skip(1),
+      tap(writeEnabled => {
+        if (!writeEnabled) {
+          this.formGroup.backupEpubBeforeWrite().value.set(false);
+        }
       })
     ).subscribe();
   }
@@ -352,6 +372,8 @@ export class LibrarySettingsModalComponent implements OnInit {
       manageCollections: library.manageCollections,
       manageReadingLists: library.manageReadingLists,
       metadataProvider: library.metadataProvider,
+      writeMetadataToEpub: library.writeMetadataToEpub ?? false,
+      backupEpubBeforeWrite: library.backupEpubBeforeWrite ?? false,
       name: library.name,
       removePrefixForSortName: library.removePrefixForSortName,
       type: library.type,

@@ -43,6 +43,8 @@ export interface Library extends LiteLibrary, IHasCover {
     inheritWebLinksFromFirstChapter: boolean;
     defaultLanguage: string;
     metadataProvider: MetadataProvider;
+    writeMetadataToEpub: boolean;
+    backupEpubBeforeWrite: boolean;
     libraryFileTypes: Array<FileTypeGroup>;
     excludePatterns: Array<string>;
 }

@@ -1,0 +1,855 @@
+using System.IO.Abstractions;
+using System.IO.Compression;
+using System.Text;
+using System.Xml.Linq;
+using AutoMapper;
+using Kavita.API.Database;
+using Kavita.API.Services;
+using Kavita.API.Services.Metadata;
+using Kavita.API.Services.Plus;
+using Kavita.API.Services.ReadingLists;
+using Kavita.API.Services.Scanner;
+using Kavita.API.Services.SignalR;
+using Kavita.Database.Tests;
+using Kavita.Models;
+using Kavita.Models.AutoMapper;
+using Kavita.Models.Builders;
+using Kavita.Models.Entities;
+using Kavita.Models.Entities.Enums;
+using Kavita.Models.Entities.Person;
+using Kavita.Models.Parser;
+using Kavita.Services.Builders;
+using Kavita.Services.Metadata;
+using Kavita.Services.Reading;
+using Kavita.Services.Scanner;
+using Kavita.Services.Tests.Helpers;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using NetVips;
+using NSubstitute;
+using Xunit.Abstractions;
+
+namespace Kavita.Services.Tests.Metadata;
+
+public class EpubMetadataWriterTests(ITestOutputHelper testOutputHelper) : AbstractDbTest(testOutputHelper)
+{
+    private static readonly XNamespace OpfNs = "http://www.idpf.org/2007/opf";
+    private static readonly XNamespace DcNs = "http://purl.org/dc/elements/1.1/";
+
+    private static BookService CreateBookService(IUnitOfWork? uow = null)
+    {
+        var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new FileSystem());
+        return new BookService(
+            Substitute.For<ILogger<BookService>>(),
+            ds,
+            Substitute.For<IMediaErrorService>(),
+            uow ?? Substitute.For<IUnitOfWork>());
+    }
+
+    private static EpubMetadataWriter CreateWriter(IUnitOfWork? uow = null, IDirectoryService? ds = null)
+    {
+        var unitOfWork = uow ?? Substitute.For<IUnitOfWork>();
+        var dirService = ds ?? new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new FileSystem());
+        var settingsService = new EpubMetadataSettingsService(unitOfWork);
+        return new EpubMetadataWriter(
+            unitOfWork,
+            dirService,
+            settingsService,
+            Substitute.For<ICacheService>(),
+            Substitute.For<ILogger<EpubMetadataWriter>>());
+    }
+
+    [Fact]
+    public async Task RoundTrip_Epub2_WritesAllFieldsAndPreservesUnrelatedMetadata()
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var epubPath = Path.Join(tempDir, "epub2-book.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "2.0", opfZipPath: "content.opf", includeCover: true, includeCalibreExtras: false);
+
+            var writer = CreateWriter();
+            var bookService = CreateBookService();
+
+            var request = new EpubMetadataWriteRequest
+            {
+                Title = "수정된 1권 제목",
+                Summary = "수정된 줄거리 내용입니다.",
+                Language = "ko",
+                UpdateReleaseDate = true,
+                ReleaseDate = new DateTime(2024, 8, 15),
+                Publishers = ["문학동네", "민음사"],
+                Creators = new EpubCreatorsInput
+                {
+                    Writers = ["김작가", "이공저"],
+                    Translators = ["박번역"],
+                    Editors = ["최편집"],
+                    Illustrators = ["정일러"],
+                    CoverArtists = ["한표지"],
+                    Colorists = ["윤채색"],
+                },
+                Subjects = ["판타지", "모험", "회귀"],
+                Isbn = "9788937460470",
+                SeriesName = "위대한 연대기",
+                SeriesSortName = "연대기, 위대한",
+                VolumeIndex = "2",
+            };
+
+            var ok = await writer.WriteMetadataToFileAsync(epubPath, request);
+            Assert.True(ok);
+
+            AssertMimetypeStoredFirst(epubPath);
+
+            var info = bookService.GetComicInfo(epubPath, out var strictOpenError);
+            Assert.Null(strictOpenError);
+            Assert.NotNull(info);
+
+            Assert.Equal("수정된 1권 제목", info.Title);
+            Assert.Equal("수정된 줄거리 내용입니다.", info.Summary);
+            Assert.Equal("ko", info.LanguageISO);
+            Assert.Equal(2024, info.Year);
+            Assert.Equal(8, info.Month);
+            Assert.Equal(15, info.Day);
+            Assert.Equal("문학동네,민음사", info.Publisher);
+            Assert.Equal("김작가,이공저", info.Writer.TrimEnd(','));
+            Assert.Equal("박번역", info.Translator.TrimEnd(','));
+            Assert.Equal("최편집", info.Editor.TrimEnd(','));
+            Assert.Equal("정일러", info.Inker.TrimEnd(','));
+            Assert.Equal("한표지", info.CoverArtist.TrimEnd(','));
+            Assert.Equal("윤채색", info.Colorist.TrimEnd(','));
+            Assert.Equal("판타지,모험,회귀", info.Genre);
+            Assert.Equal("9788937460470", info.Isbn);
+            Assert.Equal("위대한 연대기", info.Series);
+            Assert.Equal("연대기, 위대한", info.SeriesSort);
+            Assert.Equal("2", info.Volume);
+
+            // Verify EPUB 2 opf:role attributes AND preserved unrelated tags
+            var opfDoc = ReadOpfFromEpub(epubPath, "content.opf");
+            var metadata = opfDoc.Root!.Element(OpfNs + "metadata")!;
+            Assert.Equal("Public domain notice", metadata.Element(DcNs + "rights")?.Value);
+            Assert.Equal("2020-01-01T00:00:00Z",
+                metadata.Elements(DcNs + "date").FirstOrDefault(d => (string?)d.Attribute(OpfNs + "event") == "conversion")?.Value);
+            Assert.Contains(metadata.Elements(DcNs + "creator"),
+                c => c.Value == "박번역" && (string?)c.Attribute(OpfNs + "role") == "trl");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RoundTrip_Epub3_WritesRefinesAndOpensStrictly()
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var epubPath = Path.Join(tempDir, "epub3-book.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "3.0", opfZipPath: "OEBPS/content.opf", includeCover: true, includeCalibreExtras: false);
+
+            var writer = CreateWriter();
+            var bookService = CreateBookService();
+
+            var request = new EpubMetadataWriteRequest
+            {
+                Title = "EPUB3 챕터 제목",
+                Summary = "EPUB3 줄거리",
+                Language = "ja",
+                UpdateReleaseDate = true,
+                ReleaseDate = new DateTime(2025, 3, 21),
+                Publishers = ["카도카와"],
+                Creators = new EpubCreatorsInput
+                {
+                    Writers = ["미아키 스가루"],
+                    Translators = ["현정수"],
+                    CoverArtists = ["E9L"],
+                },
+                Subjects = ["라이트노벨", "드라마"],
+                Isbn = "9788926799017",
+                SeriesName = "삼일간의 행복 시리즈",
+                SeriesSortName = "행복 시리즈, 삼일간의",
+                VolumeIndex = "1",
+            };
+
+            Assert.True(await writer.WriteMetadataToFileAsync(epubPath, request));
+            AssertMimetypeStoredFirst(epubPath);
+
+            var info = bookService.GetComicInfo(epubPath, out var strictOpenError);
+            Assert.Null(strictOpenError);
+            Assert.NotNull(info);
+
+            Assert.Equal("EPUB3 챕터 제목", info.Title);
+            Assert.Equal("EPUB3 줄거리", info.Summary);
+            Assert.Equal("ja", info.LanguageISO);
+            Assert.Equal(2025, info.Year);
+            Assert.Equal(3, info.Month);
+            Assert.Equal(21, info.Day);
+            Assert.Equal("카도카와", info.Publisher);
+            Assert.Equal("미아키 스가루", info.Writer.TrimEnd(','));
+            Assert.Equal("현정수", info.Translator.TrimEnd(','));
+            Assert.Equal("E9L", info.CoverArtist.TrimEnd(','));
+            Assert.Equal("라이트노벨,드라마", info.Genre);
+            Assert.Equal("9788926799017", info.Isbn);
+            Assert.Equal("삼일간의 행복 시리즈", info.Series);
+            Assert.Equal("행복 시리즈, 삼일간의", info.SeriesSort);
+            Assert.Equal("1", info.Volume);
+
+            var parsed = bookService.ParseInfo(epubPath);
+            Assert.NotNull(parsed);
+            Assert.Equal("삼일간의 행복 시리즈", parsed.Series);
+            Assert.Equal("1", parsed.Volumes);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task CalibreEpub_PreservesCalibreSpecificTagsAndBookProducer()
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var epubPath = Path.Join(tempDir, "calibre-book.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "2.0", opfZipPath: "content.opf", includeCover: true, includeCalibreExtras: true);
+
+            var writer = CreateWriter();
+            var bookService = CreateBookService();
+
+            var request = new EpubMetadataWriteRequest
+            {
+                Title = "칼리버 도서 수정본",
+                SeriesName = "칼리버 시리즈",
+                VolumeIndex = "3",
+                Subjects = ["SF", "우주"],
+            };
+
+            Assert.True(await writer.WriteMetadataToFileAsync(epubPath, request));
+
+            var info = bookService.GetComicInfo(epubPath, out var strictOpenError);
+            Assert.Null(strictOpenError);
+            Assert.NotNull(info);
+            Assert.Equal("칼리버 도서 수정본", info.Title);
+            Assert.Equal("칼리버 시리즈", info.Series);
+            Assert.Equal("3", info.Volume);
+            Assert.Equal(8.0f, info.UserRating); // calibre:rating preserved!
+
+            var opfDoc = ReadOpfFromEpub(epubPath, "content.opf");
+            var metadata = opfDoc.Root!.Element(OpfNs + "metadata")!;
+            Assert.Contains(metadata.Elements(DcNs + "contributor"),
+                c => c.Value.Contains("calibre", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(metadata.Elements(OpfNs + "meta"),
+                m => (string?)m.Attribute("name") == "calibre:user_categories");
+            Assert.Contains(metadata.Elements(OpfNs + "meta"),
+                m => (string?)m.Attribute("name") == "calibre:timestamp");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task EpubWithoutCover_AndNestedOpfSubfolder_AddsAndReplacesCover()
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var epubPath = Path.Join(tempDir, "nested-no-cover.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "3.0", opfZipPath: "OPS/package/sub/book.opf", includeCover: false, includeCalibreExtras: false);
+
+            var newCoverPath = Path.Join(tempDir, "uploaded-cover.png");
+            CreateSolidPng(newCoverPath, width: 120, height: 180, r: 40, g: 120, b: 220);
+
+            var writer = CreateWriter();
+            var bookService = CreateBookService();
+
+            // 1. Add cover to an EPUB that originally had NO cover and has OPF deep in OPS/package/sub/
+            Assert.True(await writer.WriteMetadataToFileAsync(epubPath, new EpubMetadataWriteRequest
+            {
+                Title = "표지 추가 테스트",
+                CoverImagePath = newCoverPath
+            }));
+
+            var info = bookService.GetComicInfo(epubPath, out var strictOpenError);
+            Assert.Null(strictOpenError);
+            Assert.Equal("표지 추가 테스트", info!.Title);
+
+            using (var openedCover = bookService.OpenCover(epubPath))
+            {
+                Assert.NotNull(openedCover);
+                using var ms = new MemoryStream();
+                ((Models.Images.ImageSource.FromStream)openedCover.Source).Stream.CopyTo(ms);
+                using var img = Image.NewFromBuffer(ms.ToArray());
+                Assert.Equal(120, img.Width);
+                Assert.Equal(180, img.Height);
+            }
+
+            // 2. Replace existing JPEG cover on an EPUB using a PNG with alpha channel
+            var jpgCoverEpub = Path.Join(tempDir, "existing-jpg-cover.epub");
+            CreateSyntheticEpub(jpgCoverEpub, epubVersion: "2.0", opfZipPath: "OEBPS/content.opf", includeCover: true, includeCalibreExtras: false);
+
+            var replacementPng = Path.Join(tempDir, "replacement-rgba.png");
+            CreateSolidPng(replacementPng, width: 160, height: 240, r: 200, g: 50, b: 60, alpha: 180);
+
+            Assert.True(await writer.WriteMetadataToFileAsync(jpgCoverEpub, new EpubMetadataWriteRequest
+            {
+                CoverImagePath = replacementPng
+            }));
+
+            using (var openedReplaced = bookService.OpenCover(jpgCoverEpub))
+            {
+                Assert.NotNull(openedReplaced);
+                using var ms = new MemoryStream();
+                ((Models.Images.ImageSource.FromStream)openedReplaced.Source).Stream.CopyTo(ms);
+                using var img = Image.NewFromBuffer(ms.ToArray());
+                Assert.Equal(160, img.Width);
+                Assert.Equal(240, img.Height);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Theory]
+    [InlineData("not-a-zip")]
+    [InlineData("missing-container")]
+    [InlineData("malformed-opf")]
+    public async Task CorruptedEpub_LeavesOriginalFileBytesAndTimestampUntouched(string corruptionKind)
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var epubPath = Path.Join(tempDir, $"corrupt-{corruptionKind}.epub");
+            CreateCorruptedEpub(epubPath, corruptionKind);
+
+            var fixedTimeUtc = new DateTime(2023, 5, 10, 12, 30, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(epubPath, fixedTimeUtc);
+            var originalBytes = await File.ReadAllBytesAsync(epubPath);
+
+            var writer = CreateWriter();
+            var result = await writer.WriteMetadataToFileAsync(epubPath, new EpubMetadataWriteRequest
+            {
+                Title = "이 제목은 기록되면 안 됨"
+            });
+
+            Assert.False(result);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(epubPath));
+            Assert.Equal(fixedTimeUtc, File.GetLastWriteTimeUtc(epubPath));
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task EndToEnd_LibraryToggle_BackupOnce_AndScannerUnchangedCheck()
+    {
+        var (unitOfWork, context, _) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "library");
+            var seriesFolder = Path.Join(libraryRoot, "MySeries");
+            var configRoot = Path.Join(tempDir, "config");
+            var epubBackupDir = Path.Join(configRoot, "epub-backups");
+            Directory.CreateDirectory(seriesFolder);
+            Directory.CreateDirectory(configRoot);
+
+            var epubPath = Path.Join(seriesFolder, "vol1.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "3.0", opfZipPath: "OEBPS/content.opf", includeCover: true, includeCalibreExtras: false);
+            var originalBytes = await File.ReadAllBytesAsync(epubPath);
+            var initialWriteUtc = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(epubPath, initialWriteUtc);
+
+            var ds = Substitute.For<IDirectoryService>();
+            ds.EpubBackupDirectory.Returns(epubBackupDir);
+            ds.CoverImageDirectory.Returns(Path.Join(configRoot, "covers"));
+
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var cacheService = Substitute.For<ICacheService>();
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService, cacheService,
+                Substitute.For<ILogger<EpubMetadataWriter>>());
+            var bookService = CreateBookService(unitOfWork);
+
+            var bookLibrary = new LibraryBuilder("MyBooks", LibraryType.Book)
+                .WithFolderPath(new FolderPathBuilder(libraryRoot).Build())
+                .Build();
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+
+            var mangaFile = new MangaFileBuilder(epubPath, MangaFormat.Epub, 1)
+                .WithBytes(originalBytes.Length)
+                .Build();
+            mangaFile.FileLastWriteTimeUtc = initialWriteUtc;
+
+            var chapter = new ChapterBuilder("1")
+                .WithTitle("원래 제목")
+                .WithFile(mangaFile)
+                .Build();
+            chapter.TitleName = "변경된 챕터 제목";
+            chapter.TitleNameLocked = true;
+            chapter.SummaryLocked = false;
+
+            var series = new SeriesBuilder("새로운 시리즈 이름")
+                .WithFormat(MangaFormat.Epub)
+                .WithVolume(new VolumeBuilder("1")
+                    .WithChapter(chapter)
+                    .Build())
+                .Build();
+            series.Library = bookLibrary;
+            series.LibraryId = bookLibrary.Id;
+            series.FolderPath = Parser.NormalizePath(seriesFolder);
+            series.UpdateLastFolderScanned(initialWriteUtc.ToLocalTime().AddMinutes(5));
+            series.Metadata.Summary = "시리즈 전체 줄거리";
+            series.Metadata.Genres.Add(new GenreBuilder("판타지").Build());
+
+            unitOfWork.SeriesRepository.Add(series);
+            await unitOfWork.CommitAsync();
+
+            // 1. Toggle is OFF -> epub file & modification time MUST NOT change
+            await writer.WriteChapterMetadataAsync(chapter.Id);
+            Assert.Equal(initialWriteUtc, File.GetLastWriteTimeUtc(epubPath));
+            Assert.False(Directory.Exists(epubBackupDir));
+
+            // 2. Enable Toggle + Backup -> First write backs up original & updates epub + MangaFile timestamps
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book,
+                writeMetadataToEpub: true, backupEpubBeforeWrite: true);
+
+            await writer.WriteChapterMetadataAsync(chapter.Id);
+
+            var expectedBackupPath = Path.Join(epubBackupDir, bookLibrary.Id.ToString(), "MySeries", "vol1.epub");
+            Assert.True(File.Exists(expectedBackupPath));
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(expectedBackupPath));
+
+            // 3. Second write (Series metadata) -> Updates epub WITHOUT overwriting the original backup, and preserves chapter locks
+            await writer.WriteSeriesMetadataAsync(series.Id, includeSeriesMetadata: true);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(expectedBackupPath));
+
+            var reloadedChapter = await context.Chapter.Include(c => c.Files).SingleAsync(c => c.Id == chapter.Id);
+            var reloadedSeries = await context.Series.SingleAsync(s => s.Id == series.Id);
+            var reloadedFile = reloadedChapter.Files.Single();
+
+            Assert.True(reloadedChapter.TitleNameLocked);
+            Assert.False(reloadedChapter.SummaryLocked);
+
+            // Verify FolderChangeCheck sees the file as UNCHANGED so next scan skips re-reading
+            var diskInfo = new FileInfo(epubPath);
+            var onDiskStamp = new FileStamp(Parser.NormalizePath(epubPath), diskInfo.Length, diskInfo.LastWriteTimeUtc);
+            var knownFile = new KnownFile(reloadedFile.Id, Parser.NormalizePath(epubPath), reloadedFile.Bytes, reloadedFile.FileLastWriteTimeUtc);
+            Assert.True(FolderChangeCheck.IsFileUnchanged(onDiskStamp, knownFile, reloadedSeries.LastFolderScanned));
+
+            // Verify reading back from disk matches both Chapter Title and Series Metadata
+            var comicInfo = bookService.GetComicInfo(epubPath, out var strictErr);
+            Assert.Null(strictErr);
+            Assert.NotNull(comicInfo);
+            Assert.Equal("변경된 챕터 제목", comicInfo.Title);
+            Assert.Equal("새로운 시리즈 이름", comicInfo.Series);
+            Assert.Equal("시리즈 전체 줄거리", comicInfo.Summary);
+            Assert.Equal("판타지", comicInfo.Genre);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RealFixtures_RoleRefinementAndTitleWithVolume_KeepReaderPagesAndStrictValidity()
+    {
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var fixturesDir = Path.Join(Directory.GetCurrentDirectory(), "../../../Test Data/BookService");
+            var roleEpub = Path.Join(tempDir, "Role Refinement.epub");
+            var volEpub = Path.Join(tempDir, "TitleWithVolume.epub");
+            File.Copy(Path.Join(fixturesDir, "Role Refinement.epub"), roleEpub);
+            File.Copy(Path.Join(fixturesDir, "TitleWithVolume.epub"), volEpub);
+
+            var writer = CreateWriter();
+            var bookService = CreateBookService();
+
+            var pagesBefore = bookService.GetNumberOfPages(roleEpub);
+            Assert.True(pagesBefore > 0);
+
+            Assert.True(await writer.WriteMetadataToFileAsync(roleEpub, new EpubMetadataWriteRequest
+            {
+                Title = "삼일간의 행복 개정판",
+                Creators = new EpubCreatorsInput
+                {
+                    Writers = ["미아키 스가루"],
+                    Translators = ["현정수"],
+                    CoverArtists = ["E9L"],
+                },
+                Subjects = ["소설", "로맨스"],
+            }));
+
+            var info = bookService.GetComicInfo(roleEpub, out var strictError);
+            Assert.Null(strictError);
+            Assert.NotNull(info);
+            Assert.Equal("삼일간의 행복 개정판", info.Title);
+            Assert.Equal("미아키 스가루", info.Writer.TrimEnd(','));
+            Assert.Equal("현정수", info.Translator.TrimEnd(','));
+            Assert.Equal("E9L", info.CoverArtist.TrimEnd(','));
+            Assert.Equal(pagesBefore, bookService.GetNumberOfPages(roleEpub));
+
+            using (var cover = bookService.OpenCover(roleEpub))
+            {
+                Assert.NotNull(cover);
+            }
+
+            Assert.True(await writer.WriteMetadataToFileAsync(volEpub, new EpubMetadataWriteRequest
+            {
+                Title = "액셀 월드 2권",
+                SeriesName = "액셀 월드",
+                VolumeIndex = "2",
+            }));
+
+            var volInfo = bookService.GetComicInfo(volEpub, out var volStrictError);
+            Assert.Null(volStrictError);
+            Assert.Equal("액셀 월드 2권", volInfo!.Title);
+            Assert.Equal("액셀 월드", volInfo.Series);
+            Assert.Equal("2", volInfo.Volume);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task FullScannerIntegration_NormalScanSkips_AndForceScanPreservesUpdatedMetadata()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "BookLib");
+            var seriesFolder = Path.Join(libraryRoot, "TestBookSeries");
+            Directory.CreateDirectory(seriesFolder);
+
+            var epubPath = Path.Join(seriesFolder, "book1.epub");
+            CreateSyntheticEpub(epubPath, epubVersion: "3.0", opfZipPath: "OEBPS/content.opf", includeCover: true, includeCalibreExtras: false);
+            ScannerHelper.Backdate(libraryRoot, TimeSpan.FromMinutes(10));
+
+            var bookLibrary = new LibraryBuilder("NovelLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("bookadmin", "bookadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+
+            // 1. Initial scan imports the epub
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book, true, false);
+
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            // 2. Simulate user editing Chapter Title, Series Name, and Genre in Kavita UI (unlocked fields to prove even unlocked fields match!)
+            var importedSeries = await context.Series
+                .Include(s => s.Metadata).ThenInclude(m => m.Genres)
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.LibraryId == bookLibrary.Id);
+
+            importedSeries.Name = "변경된 시리즈명";
+            importedSeries.NormalizedName = Parser.Normalize(importedSeries.Name);
+            importedSeries.SortName = "변경된 시리즈명";
+            importedSeries.Metadata.Genres.Clear();
+            importedSeries.Metadata.Genres.Add(new GenreBuilder("미스터리").Build());
+
+            var importedChapter = importedSeries.Volumes.SelectMany(v => v.Chapters).Single();
+            importedChapter.TitleName = "변경된 1권 제목";
+            await unitOfWork.CommitAsync();
+
+            await writer.WriteChapterMetadataAsync(importedChapter.Id);
+            await writer.WriteSeriesMetadataAsync(importedSeries.Id, includeSeriesMetadata: true);
+            context.ChangeTracker.Clear();
+
+            // 3. Normal library scan -> FolderChangeCheck sees unchanged file and skips rescanning!
+            var scannedAtBeforeNormalScan = (await context.Series.AsNoTracking().SingleAsync(s => s.Id == importedSeries.Id)).LastFolderScanned;
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            var scannedAtAfterNormalScan = (await context.Series.AsNoTracking().SingleAsync(s => s.Id == importedSeries.Id)).LastFolderScanned;
+            Assert.Equal(scannedAtBeforeNormalScan, scannedAtAfterNormalScan);
+
+            // 4. Force scan -> Re-reads the epub from disk and preserves all updated values!
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: true);
+            context.ChangeTracker.Clear();
+
+            var afterForceSeries = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Metadata).ThenInclude(m => m.Genres)
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.LibraryId == bookLibrary.Id);
+
+            Assert.Equal("변경된 시리즈명", afterForceSeries.Name);
+            var afterForceChapter = afterForceSeries.Volumes.SelectMany(v => v.Chapters).Single();
+            Assert.Equal("변경된 1권 제목", afterForceChapter.TitleName);
+            Assert.Contains(afterForceSeries.Metadata.Genres, g => g.NormalizedTitle == Parser.Normalize("미스터리"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    private static ScannerService CreateBookScannerService(IUnitOfWork unitOfWork, DirectoryService ds, IFileSystem fs, IMapper mapper)
+    {
+        var eventHub = Substitute.For<IEventHub>();
+        var mediaErrorService = Substitute.For<IMediaErrorService>();
+        var archiveService = new ArchiveService(Substitute.For<ILogger<ArchiveService>>(), ds, mediaErrorService);
+        var bookService = new BookService(Substitute.For<ILogger<BookService>>(), ds, mediaErrorService, unitOfWork);
+        var readingItemService = new ReadingItemService(archiveService, bookService, ds, Substitute.For<ILogger<ReadingItemService>>());
+
+        var processSeries = new ProcessSeries(unitOfWork, Substitute.For<ILogger<ProcessSeries>>(),
+            eventHub, ds, readingItemService, new FileService(fs),
+            Substitute.For<IReadingListService>(), Substitute.For<IExternalMetadataService>());
+
+        var serviceProvider = Substitute.For<IServiceProvider>();
+        serviceProvider.GetService(typeof(IUnitOfWork)).Returns(unitOfWork);
+        serviceProvider.GetService(typeof(IProcessSeries)).Returns(processSeries);
+        serviceProvider.GetService(typeof(IMetadataService)).Returns(Substitute.For<IMetadataService>());
+        serviceProvider.GetService(typeof(IWordCountAnalyzerService)).Returns(Substitute.For<IWordCountAnalyzerService>());
+
+        var scope = Substitute.For<IServiceScope>();
+        scope.ServiceProvider.Returns(serviceProvider);
+
+        var scopeFactory = Substitute.For<IServiceScopeFactory>();
+        scopeFactory.CreateScope().Returns(scope);
+
+        return new ScannerService(unitOfWork, Substitute.For<ILogger<ScannerService>>(),
+            Substitute.For<IMetadataService>(), Substitute.For<ICacheService>(),
+            eventHub, ds, readingItemService, scopeFactory, mapper);
+    }
+
+    private static string CreateScratchDirectory()
+    {
+        var path = Path.Join(Path.GetTempPath(), $"KavitaEpubWriterTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static void AssertMimetypeStoredFirst(string epubPath)
+    {
+        using var zip = ZipFile.OpenRead(epubPath);
+        Assert.NotEmpty(zip.Entries);
+        var first = zip.Entries[0];
+        Assert.Equal("mimetype", first.FullName);
+        Assert.Equal(first.Length, first.CompressedLength);
+        using var reader = new StreamReader(first.Open(), Encoding.ASCII);
+        Assert.Equal("application/epub+zip", reader.ReadToEnd());
+    }
+
+    private static XDocument ReadOpfFromEpub(string epubPath, string opfEntryPath)
+    {
+        using var zip = ZipFile.OpenRead(epubPath);
+        var entry = zip.GetEntry(opfEntryPath)!;
+        using var stream = entry.Open();
+        return XDocument.Load(stream);
+    }
+
+    private static void CreateSolidPng(string path, int width, int height, byte r, byte g, byte b, byte alpha = 255)
+    {
+        var pixels = new byte[width * height * 4];
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = r;
+            pixels[i + 1] = g;
+            pixels[i + 2] = b;
+            pixels[i + 3] = alpha;
+        }
+
+        using var img = Image.NewFromMemory(pixels, width, height, 4, Enums.BandFormat.Uchar);
+        img.WriteToFile(path);
+    }
+
+    private static byte[] CreateSolidJpegBytes(int width, int height)
+    {
+        var pixels = new byte[width * height * 3];
+        for (var i = 0; i < pixels.Length; i += 3)
+        {
+            pixels[i] = 90;
+            pixels[i + 1] = 140;
+            pixels[i + 2] = 190;
+        }
+
+        using var img = Image.NewFromMemory(pixels, width, height, 3, Enums.BandFormat.Uchar);
+        return img.WriteToBuffer(".jpg");
+    }
+
+    private static void CreateSyntheticEpub(string epubPath, string epubVersion, string opfZipPath,
+        bool includeCover, bool includeCalibreExtras)
+    {
+        var isEpub3 = epubVersion.StartsWith('3');
+        var opfDir = opfZipPath.Contains('/') ? opfZipPath[..(opfZipPath.LastIndexOf('/') + 1)] : string.Empty;
+
+        using var fs = new FileStream(epubPath, FileMode.Create, FileAccess.Write);
+        using var zip = new ZipArchive(fs, ZipArchiveMode.Create);
+
+        var mime = zip.CreateEntry("mimetype", CompressionLevel.NoCompression);
+        using (var s = mime.Open())
+        {
+            s.Write(Encoding.ASCII.GetBytes("application/epub+zip"));
+        }
+
+        var containerXml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="{opfZipPath}" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """;
+        WriteTextEntry(zip, "META-INF/container.xml", containerXml);
+
+        var coverMeta = includeCover && !isEpub3 ? """<meta name="cover" content="cover-img"/>""" : string.Empty;
+        var coverItem = includeCover
+            ? (isEpub3
+                ? """<item id="cover-img" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>"""
+                : """<item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>""")
+            : string.Empty;
+        var navItem = isEpub3
+            ? """<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"""
+            : string.Empty;
+        var ncxAttr = isEpub3 ? string.Empty : """ toc="ncx" """;
+        var ncxItem = isEpub3 ? string.Empty : """<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>""";
+
+        var calibreMeta = includeCalibreExtras
+            ? """
+              <dc:contributor opf:role="bkp">calibre (7.0.0) [https://calibre-ebook.com]</dc:contributor>
+              <meta name="calibre:timestamp" content="2024-01-01T00:00:00+00:00"/>
+              <meta name="calibre:user_categories" content="{}"/>
+              <meta name="calibre:rating" content="8.0"/>
+              """
+            : string.Empty;
+
+        var convDate = isEpub3
+            ? """<meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>"""
+            : """<dc:date opf:event="conversion">2020-01-01T00:00:00Z</dc:date>""";
+
+        var opfXml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf" version="{epubVersion}" unique-identifier="bookid">
+              <metadata>
+                <dc:identifier id="bookid">urn:uuid:12345678-1234-1234-1234-1234567890ab</dc:identifier>
+                <dc:title>Original Title</dc:title>
+                <dc:language>en</dc:language>
+                <dc:creator>Original Author</dc:creator>
+                <dc:rights>Public domain notice</dc:rights>
+                {convDate}
+                {calibreMeta}
+                {coverMeta}
+              </metadata>
+              <manifest>
+                <item id="chap1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+                {navItem}
+                {ncxItem}
+                {coverItem}
+              </manifest>
+              <spine{ncxAttr}>
+                <itemref idref="chap1"/>
+              </spine>
+            </package>
+            """;
+        WriteTextEntry(zip, opfZipPath, opfXml);
+
+        const string chapterXhtml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml">
+              <head><title>Chapter 1</title></head>
+              <body><p>Hello EPUB world.</p></body>
+            </html>
+            """;
+        WriteTextEntry(zip, opfDir + "chapter1.xhtml", chapterXhtml);
+
+        if (isEpub3)
+        {
+            const string navXhtml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                  <head><title>Navigation</title></head>
+                  <body>
+                    <nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter 1</a></li></ol></nav>
+                  </body>
+                </html>
+                """;
+            WriteTextEntry(zip, opfDir + "nav.xhtml", navXhtml);
+        }
+        else
+        {
+            const string ncxXml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                  <head><meta name="dtb:uid" content="urn:uuid:12345678-1234-1234-1234-1234567890ab"/></head>
+                  <docTitle><text>Original Title</text></docTitle>
+                  <navMap>
+                    <navPoint id="np-1" playOrder="1">
+                      <navLabel><text>Chapter 1</text></navLabel>
+                      <content src="chapter1.xhtml"/>
+                    </navPoint>
+                  </navMap>
+                </ncx>
+                """;
+            WriteTextEntry(zip, opfDir + "toc.ncx", ncxXml);
+        }
+
+        if (includeCover)
+        {
+            var coverEntry = zip.CreateEntry(opfDir + "images/cover.jpg", CompressionLevel.Optimal);
+            using var s = coverEntry.Open();
+            s.Write(CreateSolidJpegBytes(80, 120));
+        }
+    }
+
+    private static void CreateCorruptedEpub(string epubPath, string corruptionKind)
+    {
+        if (corruptionKind == "not-a-zip")
+        {
+            File.WriteAllText(epubPath, "this is definitely not a valid epub archive");
+            return;
+        }
+
+        using var fs = new FileStream(epubPath, FileMode.Create, FileAccess.Write);
+        using var zip = new ZipArchive(fs, ZipArchiveMode.Create);
+
+        if (corruptionKind == "missing-container")
+        {
+            WriteTextEntry(zip, "dummy.txt", "no container.xml here");
+            return;
+        }
+
+        WriteTextEntry(zip, "META-INF/container.xml", """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """);
+        WriteTextEntry(zip, "content.opf", "<package><metadata><unclosed>");
+    }
+
+    private static void WriteTextEntry(ZipArchive zip, string entryPath, string content)
+    {
+        var entry = zip.CreateEntry(entryPath, CompressionLevel.Optimal);
+        using var s = entry.Open();
+        s.Write(new UTF8Encoding(false).GetBytes(content.Trim()));
+    }
+}

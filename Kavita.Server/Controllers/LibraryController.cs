@@ -47,7 +47,8 @@ public class LibraryController(
     IUnitOfWork unitOfWork,
     IEventHub eventHub,
     IFolderWatchService folderWatchService,
-    ILocalizationService localizationService)
+    ILocalizationService localizationService,
+    IEpubMetadataSettingsService epubMetadataSettingsService)
     : BaseApiController
 {
 
@@ -132,6 +133,9 @@ public class LibraryController(
         {
             await unitOfWork.CommitAsync(ct);
         }
+
+        await epubMetadataSettingsService.UpdateLibrarySettingsAsync(
+            library.Id, library.Type, dto.WriteMetadataToEpub ?? false, dto.BackupEpubBeforeWrite ?? false, ct);
 
         if (library.FolderWatchMode != FolderWatchMode.Off)
         {
@@ -424,6 +428,7 @@ public class LibraryController(
         var sourceLibrary = await unitOfWork.LibraryRepository.GetLibraryForIdAsync(dto.SourceLibraryId, LibraryIncludes.ExcludePatterns | LibraryIncludes.FileTypes, ct);
         if (sourceLibrary == null) return BadRequest("SourceLibraryId must exist");
 
+        var sourceEpubSettings = await epubMetadataSettingsService.GetLibrarySettingsAsync(sourceLibrary.Id, ct);
         var libraries = await unitOfWork.LibraryRepository.GetLibraryForIdsAsync(dto.TargetLibraryIds, LibraryIncludes.ExcludePatterns | LibraryIncludes.FileTypes | LibraryIncludes.Folders, ct);
         foreach (var targetLibrary in libraries)
         {
@@ -448,6 +453,9 @@ public class LibraryController(
                 IncludeInSearch = sourceLibrary.IncludeInSearch,
                 ManageReadingLists = sourceLibrary.ManageReadingLists,
             }, targetLibrary, dto.IncludeType);
+
+            await epubMetadataSettingsService.UpdateLibrarySettingsAsync(
+                targetLibrary.Id, targetLibrary.Type, sourceEpubSettings.WriteEnabled, sourceEpubSettings.BackupEnabled, ct);
         }
 
         await unitOfWork.CommitAsync(ct);
@@ -618,6 +626,7 @@ public class LibraryController(
             }
 
             await unitOfWork.CommitAsync(ct);
+            await epubMetadataSettingsService.RemoveLibraryAsync(libraryId, ct);
             return true;
         }
         catch (Exception ex)
@@ -669,6 +678,9 @@ public class LibraryController(
         UpdateLibrarySettings(dto, library);
 
         if (!await unitOfWork.CommitAsync(ct)) return BadRequest(await localizationService.TranslateAsync(userId, "generic-library-update"));
+
+        await epubMetadataSettingsService.UpdateLibrarySettingsAsync(
+            library.Id, library.Type, dto.WriteMetadataToEpub, dto.BackupEpubBeforeWrite, ct);
 
         if (folderWatchingUpdate || foldersUpdate || typeUpdate)
         {

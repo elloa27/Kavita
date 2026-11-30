@@ -243,6 +243,8 @@ public static class ReviewedTextFields
         "ServerSettingKey.TotalLogs",
         "ServerSettingKey.EnableKobo",
         "ServerSettingKey.EnableKepubify",
+        "ServerSettingKey.EpubMetadataWriteLibraryIds",
+        "ServerSettingKey.EpubMetadataBackupLibraryIds",
         "SiteTheme.Author",
         "SiteTheme.CompatibleVersion",
         "SiteTheme.Description",

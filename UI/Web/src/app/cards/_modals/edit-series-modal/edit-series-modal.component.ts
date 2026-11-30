@@ -10,6 +10,7 @@ import {
   signal
 } from '@angular/core';
 import {NgbActiveModal, NgbCollapse} from '@ng-bootstrap/ng-bootstrap';
+import {ToastrService} from '@openng/ngx-toastr';
 import {forkJoin, map, of, switchMap} from 'rxjs';
 import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 import {TypeaheadComponent} from "../../../typeahead/_components/typeahead.component";
@@ -62,6 +63,7 @@ import {AgeRatingDto} from "../../../_models/metadata/age-rating-dto";
 import {PublicationStatusDto} from "../../../_models/metadata/publication-status-dto";
 import {SeriesMetadata} from "../../../_models/metadata/series-metadata";
 import {LooseLeafOrDefaultNumber, SpecialVolumeNumber} from "../../../_models/chapter";
+import {ChapterService} from "../../../_services/chapter.service";
 import {Language} from "../../../_models/metadata/language";
 import {Series} from "../../../_models/series";
 import {Tag} from "../../../_models/tag";
@@ -96,6 +98,8 @@ interface FormModel extends IHasMetadataIds {
   name: string;
   localizedName: string;
   sortName: string;
+  epubSeriesName: string;
+  epubVolumeIndex: string;
   rating: number;
   coverImage: string;
   metadataProviderOverride: string;
@@ -154,6 +158,8 @@ export class EditSeriesModalComponent implements OnInit {
   private readonly coverChooserConfigFactory = inject(CoverChooserConfigFactoryService);
   private readonly confirmService = inject(ConfirmService);
   private readonly typeaheadSettingsFactory = inject(TypeaheadConfigFactoryService);
+  private readonly chapterService = inject(ChapterService);
+  private readonly toastr = inject(ToastrService);
 
   series = model.required<Series>();
 
@@ -163,6 +169,8 @@ export class EditSeriesModalComponent implements OnInit {
     name: '',
     localizedName: '',
     sortName: '',
+    epubSeriesName: '',
+    epubVolumeIndex: '',
     rating: 0,
     metadataProviderOverride: '',
     aniListId: 0,
@@ -210,6 +218,18 @@ export class EditSeriesModalComponent implements OnInit {
 
   protected readonly expandedVolumes = signal<ReadonlySet<number>>(new Set());
   protected readonly seriesVolumes = signal<Volume[]>([]);
+  protected readonly epubSeriesInfoLoaded = signal(false);
+  protected readonly epubWriteEnabled = signal(false);
+  protected readonly existingLibrarySeriesNames = signal<string[]>([]);
+  protected readonly splitInProgressChapterId = signal<number | null>(null);
+  private initialEpubSeriesName = '';
+  private initialEpubVolumeIndex = '';
+  protected readonly allSeriesChapters = computed(() =>
+    this.seriesVolumes().flatMap(v => v.chapters.map(c => ({volume: v, chapter: c}))));
+  protected readonly isSingleBookSeries = computed(() =>
+    this.libraryType() === LibraryType.Book && this.allSeriesChapters().length === 1);
+  protected readonly isMultiBookSeries = computed(() =>
+    this.libraryType() === LibraryType.Book && this.allSeriesChapters().length > 1);
   protected readonly size = computed(() => {
     return this.seriesVolumes().reduce((sum1, volume) => {
       return sum1 + volume.chapters.reduce((sum2, chapter) => {
@@ -327,6 +347,28 @@ export class EditSeriesModalComponent implements OnInit {
       this.libraryType.set(libraryType);
       this.isLoadingVolumes.set(false);
       this.seriesVolumes.set(volumes);
+
+      const allChapters = volumes.flatMap(v => v.chapters);
+      if (libraryType === LibraryType.Book && this.accountService.hasAdminRole() && allChapters.length > 0) {
+        this.chapterService.getEpubSeriesInfo(allChapters[0].id)
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe({
+            next: (info) => {
+              this.epubWriteEnabled.set(info.writeMetadataEnabled);
+              this.existingLibrarySeriesNames.set(info.existingLibrarySeriesNames ?? []);
+              if (allChapters.length === 1) {
+                this.initialEpubSeriesName = (info.seriesName ?? '').trim();
+                this.initialEpubVolumeIndex = (info.volumeIndex ?? '').trim();
+                this.formGroup.epubSeriesName().value.set(info.seriesName ?? '');
+                this.formGroup.epubVolumeIndex().value.set(info.volumeIndex ?? '');
+              }
+              this.epubSeriesInfoLoaded.set(true);
+            },
+            error: () => {
+              this.epubSeriesInfoLoaded.set(true);
+            }
+          });
+      }
     });
 
   }
@@ -382,11 +424,20 @@ export class EditSeriesModalComponent implements OnInit {
     const metadata = this.metadata();
     if (metadata === null) return;
 
-    const model = this.formModel();
+    const {epubSeriesName, epubVolumeIndex, ...model} = this.formModel();
+    const singleChap = this.isSingleBookSeries() ? this.allSeriesChapters()[0]?.chapter : null;
+    const trimmedEpubSeries = epubSeriesName.trim();
+    const trimmedEpubVol = epubVolumeIndex.trim();
+    const singleBookEpubChanged = Boolean(
+      singleChap && this.epubWriteEnabled() && (
+        trimmedEpubSeries !== this.initialEpubSeriesName ||
+        (trimmedEpubSeries !== '' && trimmedEpubVol !== this.initialEpubVolumeIndex)
+      )
+    );
 
     // If the user renamed the series but has a locked (custom) sort name, offer to align it.
     // When the sort name is unlocked the backend reseeds it from the new name automatically.
-    const nameChanged = this.formGroup.name().dirty() ?? false;
+    const nameChanged = !singleBookEpubChanged && (this.formGroup.name().dirty() ?? false);
     if (nameChanged && this.series().sortNameLocked && model.sortName !== model.name) {
       if (await this.confirmService.confirm(translate('edit-series-modal.align-sort-name'))) {
         model.sortName = model.name;
@@ -394,9 +445,11 @@ export class EditSeriesModalComponent implements OnInit {
       }
     }
 
+    const originalSeriesId = this.series().id;
     const seriesPayload = {
       ...this.series(),
       ...model,
+      ...(singleBookEpubChanged ? {name: this.series().name} : {}),
       metadataProviderOverride: model.metadataProviderOverride === '' ? null : parseInt(model.metadataProviderOverride, 10) as MetadataProvider
     };
     writeFieldLocks(seriesPayload, this.locks);
@@ -413,14 +466,41 @@ export class EditSeriesModalComponent implements OnInit {
 
     // updateSeries runs first so a name collision (400) short-circuits the chain before metadata is written
     this.seriesService.updateSeries(seriesPayload).pipe(
-      switchMap(series => this.seriesService.updateMetadata(metadataPayload).pipe(map(() => series))),
-      switchMap(series => this.coverImageDirty
-        ? this.uploadService.updateSeriesCoverImage(this.series().id, this.selectedCover, true).pipe(map(() => series))
+      switchMap(series => series.id !== originalSeriesId
+        ? of(series)
+        : this.seriesService.updateMetadata(metadataPayload).pipe(map(() => series))),
+      switchMap(series => this.coverImageDirty && series.id === originalSeriesId
+        ? this.uploadService.updateSeriesCoverImage(originalSeriesId, this.selectedCover, true).pipe(map(() => series))
+        : of(series)),
+      switchMap(series => singleBookEpubChanged && singleChap
+        ? this.chapterService.updateEpubSeries(singleChap.id, trimmedEpubSeries, trimmedEpubVol).pipe(map(() => series))
         : of(series))
     ).subscribe((c) => {
+      if (singleBookEpubChanged || c.id !== originalSeriesId) {
+        this.toastr.info(translate('edit-chapter-modal.epub-regroup-queued'));
+      }
       this.series.set(c);
       const needsCoverUpdate = this.coverImageDirty || this.coverImageReset;
       this.modal.close(modalSaved(this.series(), needsCoverUpdate));
+    });
+  }
+
+  splitChapterOut(chapterId: number) {
+    if (this.splitInProgressChapterId() !== null) return;
+    this.splitInProgressChapterId.set(chapterId);
+    this.chapterService.updateEpubSeries(chapterId, '', '').subscribe({
+      next: (regrouped) => {
+        this.splitInProgressChapterId.set(null);
+        if (regrouped) {
+          this.toastr.info(translate('edit-chapter-modal.epub-regroup-queued'));
+          this.seriesVolumes.update(vols => vols
+            .map(v => ({...v, chapters: v.chapters.filter(c => c.id !== chapterId)}))
+            .filter(v => v.chapters.length > 0));
+        }
+      },
+      error: () => {
+        this.splitInProgressChapterId.set(null);
+      }
     });
   }
 
@@ -489,4 +569,5 @@ export class EditSeriesModalComponent implements OnInit {
   protected readonly Action = Action;
   protected readonly parseInt = parseInt;
   protected readonly AllMetadataProviders = AllMetadataProviders;
+  protected readonly LibraryType = LibraryType;
 }

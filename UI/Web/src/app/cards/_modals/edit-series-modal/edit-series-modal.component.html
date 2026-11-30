@@ -12,18 +12,91 @@
 
     @if (series()) {
       <ng-template [appEditTab]="Tabs.General">
+        @if (libraryType() === LibraryType.Book && accountService.hasAdminRole() && epubSeriesInfoLoaded() && !epubWriteEnabled()) {
+          <div class="alert alert-info py-2 small mb-3" role="alert">
+            {{t('epub-write-disabled-hint')}}
+          </div>
+        }
+
         <div class="row">
           <div class="mb-3" style="width: 100%">
-            <app-setting-item [title]="t('name-label')" [toggleOnViewClick]="false" [showEdit]="false" [control]="formGroup.name">
+            <app-setting-item [title]="t('name-label')"
+                              [subtitle]="isMultiBookSeries() && epubWriteEnabled() ? t('epub-merge-series-tooltip') : ''"
+                              [toggleOnViewClick]="false" [showEdit]="false" [control]="formGroup.name">
               <ng-template #view>
                 <app-lockable-field [(locked)]="locks.name">
                   <input class="form-control" [formField]="formGroup.name" type="text"
+                         [attr.list]="isMultiBookSeries() && epubWriteEnabled() ? 'series-modal-epub-series-list' : null"
                          [appFormField]="formGroup.name">
                 </app-lockable-field>
               </ng-template>
             </app-setting-item>
           </div>
         </div>
+
+        @if (libraryType() === LibraryType.Book && accountService.hasAdminRole() && epubSeriesInfoLoaded() && epubWriteEnabled()) {
+          <datalist id="series-modal-epub-series-list">
+            @for (name of existingLibrarySeriesNames(); track name) {
+              <option [value]="name"></option>
+            }
+          </datalist>
+
+          @if (isSingleBookSeries()) {
+            <div class="row">
+              <div class="col-md-9 col-sm-12 mb-3">
+                <app-setting-item [title]="t('epub-series-name-label')" [subtitle]="t('epub-series-name-tooltip')"
+                                  [showEdit]="false" [toggleOnViewClick]="false" [control]="formGroup.epubSeriesName">
+                  <ng-template #view>
+                    <input class="form-control" [formField]="formGroup.epubSeriesName" type="text"
+                           list="series-modal-epub-series-list"
+                           [placeholder]="t('epub-series-name-placeholder')"
+                           [appFormField]="formGroup.epubSeriesName">
+                  </ng-template>
+                </app-setting-item>
+              </div>
+
+              <div class="col-md-3 col-sm-12 mb-3">
+                <app-setting-item [title]="t('epub-volume-index-label')" [subtitle]="t('epub-volume-index-tooltip')"
+                                  [showEdit]="false" [toggleOnViewClick]="false" [control]="formGroup.epubVolumeIndex">
+                  <ng-template #view>
+                    <input class="form-control" [formField]="formGroup.epubVolumeIndex" type="text"
+                           [placeholder]="t('epub-volume-index-placeholder')"
+                           [appFormField]="formGroup.epubVolumeIndex">
+                  </ng-template>
+                </app-setting-item>
+              </div>
+            </div>
+          }
+
+          @if (isMultiBookSeries()) {
+            <div class="row">
+              <div class="mb-3" style="width: 100%">
+                <app-setting-item [title]="t('epub-grouped-books-label')" [subtitle]="t('epub-grouped-books-tooltip')"
+                                  [showEdit]="false" [toggleOnViewClick]="false">
+                  <ng-template #view>
+                    <div class="d-flex flex-column gap-2 mt-1">
+                      @for (item of allSeriesChapters(); track item.chapter.id) {
+                        <div class="d-flex align-items-center justify-content-between border rounded px-2 py-1">
+                          <span class="text-truncate me-2 small">
+                            <strong>{{formatVolumeName(item.volume)}}</strong>
+                            @if (item.chapter.titleName) {
+                              <span class="ms-1 text-muted">· {{item.chapter.titleName}}</span>
+                            }
+                          </span>
+                          <button type="button" class="btn btn-sm btn-outline-secondary flex-shrink-0"
+                                  [disabled]="splitInProgressChapterId() !== null"
+                                  (click)="splitChapterOut(item.chapter.id)">
+                            {{t('epub-split-book-btn')}}
+                          </button>
+                        </div>
+                      }
+                    </div>
+                  </ng-template>
+                </app-setting-item>
+              </div>
+            </div>
+          }
+        }
 
         <div class="row">
           <div class="mb-3" style="width: 100%">

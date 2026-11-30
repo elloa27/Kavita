@@ -2,16 +2,20 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  DestroyRef,
   effect,
   inject,
   input,
   model,
+  OnInit,
   signal,
   untracked
 } from '@angular/core';
-import {form} from "@angular/forms/signals";
+import {form, FormField} from "@angular/forms/signals";
+import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 import {NgbActiveModal} from "@ng-bootstrap/ng-bootstrap";
-import {TranslocoDirective} from "@jsverse/transloco";
+import {ToastrService} from "@openng/ngx-toastr";
+import {translate, TranslocoDirective} from "@jsverse/transloco";
 import {SettingItemComponent} from "../../settings/_components/setting-item/setting-item.component";
 import {EntityTitleComponent} from "../../cards/entity-title/entity-title.component";
 import {SettingButtonComponent} from "../../settings/_components/setting-button/setting-button.component";
@@ -52,8 +56,12 @@ import {EditModalShellComponent} from "../../shared/edit-modal-shell/edit-modal-
 import {EditTabDirective} from "../../shared/_directive/edit-tab.directive";
 import {MangaFormat} from "../../_models/manga-format";
 import {standaloneLocks} from "../../_helpers/field-lock";
+import {FormFieldDirective} from "../../_directives/form-field.directive";
+import {ChapterService} from "../../_services/chapter.service";
 
 interface FormModel {
+  epubSeriesName: string;
+  epubVolumeIndex: string;
   aniListId: number;
   malId: number;
   hardcoverId: number;
@@ -81,22 +89,27 @@ const blacklist = [Action.Edit, Action.IncognitoRead, Action.AddToReadingList];
     ReadTimePipe,
     EditExternalMetadataFormComponent,
     EditModalShellComponent,
-    EditTabDirective
+    EditTabDirective,
+    FormField,
+    FormFieldDirective
   ],
   templateUrl: './edit-volume-modal.component.html',
   styleUrl: './edit-volume-modal.component.scss',
   changeDetection: ChangeDetectionStrategy.OnPush
 })
-export class EditVolumeModalComponent {
+export class EditVolumeModalComponent implements OnInit {
   public readonly modal = inject(NgbActiveModal);
   public readonly utilityService = inject(UtilityService);
   public readonly imageService = inject(ImageService);
   private readonly uploadService = inject(UploadService);
   public readonly accountService = inject(AccountService);
+  private readonly destroyRef = inject(DestroyRef);
   private readonly actionFactoryService = inject(ActionFactoryService);
   private readonly actionService = inject(ActionService);
   private readonly downloadService = inject(DownloadService);
   private readonly volumeService = inject(VolumeService);
+  private readonly chapterService = inject(ChapterService);
+  private readonly toastr = inject(ToastrService);
   protected readonly breakpointService = inject(BreakpointService);
   private readonly coverChooserConfigFactory = inject(CoverChooserConfigFactoryService);
 
@@ -106,12 +119,23 @@ export class EditVolumeModalComponent {
   seriesId = input.required<number>();
 
   activeId = signal<Tabs>(Tabs.Info);
+  protected readonly epubSeriesInfoLoaded = signal(false);
+  protected readonly epubWriteEnabled = signal(false);
+  protected readonly existingLibrarySeriesNames = signal<string[]>([]);
+  protected readonly showBookSeriesTab = computed(() =>
+    this.libraryType() === LibraryType.Book &&
+    this.accountService.hasAdminRole() &&
+    (this.volume()?.chapters?.length ?? 0) === 1);
+  private initialEpubSeriesName = '';
+  private initialEpubVolumeIndex = '';
 
   private selectedCover: string = '';
   private coverImageReset = false;
   private coverImageDirty = false;
 
   private readonly formModel = signal<FormModel>({
+    epubSeriesName: '',
+    epubVolumeIndex: '',
     aniListId: 0,
     malId: 0,
     hardcoverId: 0,
@@ -150,7 +174,8 @@ export class EditVolumeModalComponent {
 
     effect(() => {
       untracked(() => {
-        this.formModel.set({
+        this.formModel.update(m => ({
+          ...m,
           aniListId: this.volume().aniListId,
           malId: this.volume().malId,
           hardcoverId: this.volume().hardcoverId,
@@ -158,9 +183,32 @@ export class EditVolumeModalComponent {
           comicVineId: this.volume().comicVineId,
           mangaBakaId: this.volume().mangaBakaId,
           cbrId: this.volume().cbrId,
-        });
+        }));
       });
     });
+  }
+
+  ngOnInit() {
+    if (this.showBookSeriesTab()) {
+      this.activeId.set(Tabs.General);
+      const chapterId = this.volume().chapters[0].id;
+      this.chapterService.getEpubSeriesInfo(chapterId)
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe({
+          next: (info) => {
+            this.epubWriteEnabled.set(info.writeMetadataEnabled);
+            this.existingLibrarySeriesNames.set(info.existingLibrarySeriesNames ?? []);
+            this.initialEpubSeriesName = (info.seriesName ?? '').trim();
+            this.initialEpubVolumeIndex = (info.volumeIndex ?? '').trim();
+            this.formGroup.epubSeriesName().value.set(info.seriesName ?? '');
+            this.formGroup.epubVolumeIndex().value.set(info.volumeIndex ?? '');
+            this.epubSeriesInfoLoaded.set(true);
+          },
+          error: () => {
+            this.epubSeriesInfoLoaded.set(true);
+          }
+        });
+    }
   }
 
 
@@ -173,15 +221,29 @@ export class EditVolumeModalComponent {
   }
 
   save() {
-    const model = this.formModel();
+    const {epubSeriesName, epubVolumeIndex, ...model} = this.formModel();
+    const canWriteEpubSeries = this.showBookSeriesTab() && this.epubWriteEnabled();
+    const trimmedSeries = epubSeriesName.trim();
+    const trimmedVol = epubVolumeIndex.trim();
+    const epubSeriesChanged = canWriteEpubSeries && (
+      trimmedSeries !== this.initialEpubSeriesName ||
+      (trimmedSeries !== '' && trimmedVol !== this.initialEpubVolumeIndex)
+    );
+    const chapterId = this.volume().chapters?.[0]?.id ?? 0;
 
     const updateData = {id: this.volume().id, ...model} as UpdateVolumeRequest;
 
     this.volumeService.updateVolume(updateData).pipe(
       switchMap(vol => this.coverImageDirty
         ? this.uploadService.updateVolumeCoverImage(this.volume().id, this.selectedCover, true).pipe(map(() => vol))
+        : of(vol)),
+      switchMap(vol => epubSeriesChanged && chapterId > 0
+        ? this.chapterService.updateEpubSeries(chapterId, trimmedSeries, trimmedVol).pipe(map(() => vol))
         : of(vol))
     ).subscribe((v) => {
+      if (epubSeriesChanged) {
+        this.toastr.info(translate('edit-chapter-modal.epub-regroup-queued'));
+      }
       this.volume.set(v);
       const needsCoverUpdate = this.coverImageDirty || this.coverImageReset;
       this.modal.close(modalSaved(this.volume(), needsCoverUpdate));

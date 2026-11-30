@@ -1671,7 +1671,18 @@
         "align-sort-name": "이 시리즈의 이름을 변경했지만 정렬 이름이 잠겨 있습니다. 정렬 이름을 새 이름에 맞게 변경하시겠습니까?",
         "metadata-provider-override-label": "메타데이터 제공자 덮어쓰기",
         "metadata-provider-override-tooltip": "이 시리즈에 라이브러리 기본값과 다른 메타데이터 제공자를 사용합니다",
-        "metadata-provider-override-default": "라이브러리 기본값 사용"
+        "metadata-provider-override-default": "라이브러리 기본값 사용",
+        "epub-series-name-label": "{{edit-chapter-modal.epub-series-name-label}}",
+        "epub-series-name-placeholder": "{{edit-chapter-modal.epub-series-name-placeholder}}",
+        "epub-series-name-tooltip": "{{edit-chapter-modal.epub-series-name-tooltip}}",
+        "epub-volume-index-label": "{{edit-chapter-modal.epub-volume-index-label}}",
+        "epub-volume-index-placeholder": "{{edit-chapter-modal.epub-volume-index-placeholder}}",
+        "epub-volume-index-tooltip": "{{edit-chapter-modal.epub-volume-index-tooltip}}",
+        "epub-write-disabled-hint": "{{edit-chapter-modal.epub-write-disabled-hint}}",
+        "epub-merge-series-tooltip": "기존 시리즈 이름을 선택해 저장하면 이 시리즈의 모든 도서가 해당 시리즈로 병합됩니다.",
+        "epub-grouped-books-label": "포함된 도서 (시리즈 분리)",
+        "epub-grouped-books-tooltip": "개별 도서를 단독 도서로 즉시 분리할 수 있습니다.",
+        "epub-split-book-btn": "단독 분리"
     },
     "edit-chapter-modal": {
         "title": "편집",
@@ -1742,7 +1753,15 @@
         "files-label": "{{edit-chapter-modal.files-label}}",
         "cover-image-description": "{{edit-series-modal.cover-image-description}}",
         "read-time-label": "{{edit-chapter-modal.read-time-label}}",
-        "external-ids-tab": "{{tabs.external-ids-tab}}"
+        "external-ids-tab": "{{tabs.external-ids-tab}}",
+        "general-tab": "{{tabs.general-tab}}",
+        "epub-series-name-label": "{{edit-chapter-modal.epub-series-name-label}}",
+        "epub-series-name-placeholder": "{{edit-chapter-modal.epub-series-name-placeholder}}",
+        "epub-series-name-tooltip": "{{edit-chapter-modal.epub-series-name-tooltip}}",
+        "epub-volume-index-label": "{{edit-chapter-modal.epub-volume-index-label}}",
+        "epub-volume-index-placeholder": "{{edit-chapter-modal.epub-volume-index-placeholder}}",
+        "epub-volume-index-tooltip": "{{edit-chapter-modal.epub-volume-index-tooltip}}",
+        "epub-write-disabled-hint": "{{edit-chapter-modal.epub-write-disabled-hint}}"
     },
     "day-breakdown": {
         "title": "요일별 요약",

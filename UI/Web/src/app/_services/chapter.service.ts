@@ -21,6 +21,10 @@ export class ChapterService {
     return this.httpClient.get<ChapterEpubSeriesInfo>(this.baseUrl + 'chapter/epub-series-info?chapterId=' + chapterId);
   }
 
+  updateEpubSeries(chapterId: number, seriesName: string, volumeIndex: string) {
+    return this.httpClient.post<boolean>(this.baseUrl + 'chapter/update-epub-series', {chapterId, seriesName, volumeIndex});
+  }
+
   deleteChapter(chapterId: number) {
     return this.httpClient.delete<boolean>(this.baseUrl + 'chapter?chapterId=' + chapterId);
   }

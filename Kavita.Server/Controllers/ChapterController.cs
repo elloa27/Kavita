@@ -71,6 +71,24 @@ public class ChapterController(
     }
 
     /// <summary>
+    /// Updates EPUB series name and volume index for a single chapter and triggers library regrouping scan
+    /// </summary>
+    [HttpPost("update-epub-series")]
+    [Authorize(Policy = PolicyGroups.AdminPolicy)]
+    public async Task<ActionResult<bool>> UpdateChapterEpubSeries(UpdateChapterEpubSeriesDto dto)
+    {
+        var ct = HttpContext.RequestAborted;
+        if (epubMetadataWriter == null || dto.ChapterId <= 0)
+        {
+            return Ok(false);
+        }
+
+        var regrouped = await epubMetadataWriter.ApplyChapterMetadataAndRegroupIfNeededAsync(
+            dto.ChapterId, dto.SeriesName, dto.VolumeIndex, ct);
+        return Ok(regrouped);
+    }
+
+    /// <summary>
     /// Returns information to restore chapters in the Kobo Sync UI
     /// </summary>
     /// <param name="syncPointId"></param>

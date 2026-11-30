@@ -24,7 +24,22 @@ else
 fi
 
 echo "Starting Kavita"
-echo ls -l "/kavita/config/appsettings.json"
+
+# Support Unraid / LinuxServer templates mounting /config instead of /kavita/config
+if awk '$5 == "/config" {found=1} END {exit !found}' /proc/self/mountinfo && \
+   ! awk '$5 == "/kavita/config" {found=1} END {exit !found}' /proc/self/mountinfo; then
+    echo "Detected volume mount at /config; linking /kavita/config -> /config"
+    rm -rf /kavita/config
+    ln -s /config /kavita/config
+fi
+
+mkdir -p /kavita/config
+if [ ! -f "/kavita/config/appsettings.json" ] && [ ! -f "/kavita/config/appsettings-init.json" ]; then
+    echo "Initializing /kavita/config/appsettings.json from template..."
+    cp /tmp/config/appsettings.json /kavita/config/appsettings.json
+fi
+
+ls -l "/kavita/config/appsettings.json" 2>/dev/null || true
 
 exec ./Kavita
 

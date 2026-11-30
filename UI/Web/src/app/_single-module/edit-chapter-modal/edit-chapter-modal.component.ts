@@ -11,7 +11,8 @@ import {
   signal
 } from '@angular/core';
 import {NgbActiveModal} from "@ng-bootstrap/ng-bootstrap";
-import {TranslocoDirective} from "@jsverse/transloco";
+import {ToastrService} from "@openng/ngx-toastr";
+import {translate, TranslocoDirective} from "@jsverse/transloco";
 import {AccountService} from "../../_services/account.service";
 import {Chapter} from "../../_models/chapter";
 import {LibraryType} from "../../_models/library/library";
@@ -73,6 +74,8 @@ import {AgeRatingPipe} from "../../_pipes/age-rating.pipe";
 interface FormModel extends IHasMetadataIds, PersonFields {
   titleName: string;
   sortOrder: number;
+  epubSeriesName: string;
+  epubVolumeIndex: string;
   summary: string;
   language: string;
   isbn: string;
@@ -137,6 +140,7 @@ export class EditChapterModalComponent implements OnInit {
   private readonly chapterService = inject(ChapterService);
   private readonly coverChooserConfigFactory = inject(CoverChooserConfigFactoryService);
   private readonly typeaheadSettingsFactory = inject(TypeaheadConfigFactoryService);
+  private readonly toastr = inject(ToastrService);
 
   chapter = model.required<Chapter>();
   libraryType = input.required<LibraryType>();
@@ -144,6 +148,11 @@ export class EditChapterModalComponent implements OnInit {
   seriesId = input.required<number>();
 
   protected readonly activeId = signal(Tabs.General);
+  protected readonly epubSeriesInfoLoaded = signal(false);
+  protected readonly epubWriteEnabled = signal(false);
+  protected readonly existingLibrarySeriesNames = signal<string[]>([]);
+  private initialEpubSeriesName = '';
+  private initialEpubVolumeIndex = '';
   private selectedCover = '';
   private coverImageReset = false;
   private coverImageDirty = false;
@@ -153,6 +162,8 @@ export class EditChapterModalComponent implements OnInit {
     aniListId: 0,
     cbrId: 0,
     comicVineId: null,
+    epubSeriesName: '',
+    epubVolumeIndex: '',
     genres: [],
     hardcoverId: 0,
     isbn: '',
@@ -217,6 +228,8 @@ export class EditChapterModalComponent implements OnInit {
     this.formModel.set({
       titleName: this.chapter().titleName,
       sortOrder: Math.max(0, this.chapter().sortOrder),
+      epubSeriesName: '',
+      epubVolumeIndex: '',
       summary: this.chapter().summary || '',
       language: this.chapter().language,
       isbn: this.chapter().isbn,
@@ -234,6 +247,25 @@ export class EditChapterModalComponent implements OnInit {
       ...personFieldsFrom(this.chapter()),
     });
 
+    if (this.libraryType() === LibraryType.Book && this.accountService.hasAdminRole()) {
+      this.chapterService.getEpubSeriesInfo(this.chapter().id)
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe({
+          next: (info) => {
+            this.epubWriteEnabled.set(info.writeMetadataEnabled);
+            this.existingLibrarySeriesNames.set(info.existingLibrarySeriesNames ?? []);
+            this.initialEpubSeriesName = (info.seriesName ?? '').trim();
+            this.initialEpubVolumeIndex = (info.volumeIndex ?? '').trim();
+            this.formGroup.epubSeriesName().value.set(info.seriesName ?? '');
+            this.formGroup.epubVolumeIndex().value.set(info.volumeIndex ?? '');
+            this.epubSeriesInfoLoaded.set(true);
+          },
+          error: () => {
+            this.epubSeriesInfoLoaded.set(true);
+          }
+        });
+    }
+
     this.setupPersonTypeahead();
   }
 
@@ -246,12 +278,20 @@ export class EditChapterModalComponent implements OnInit {
   }
 
   save() {
-    const model = this.formModel();
+    const {epubSeriesName, epubVolumeIndex, ...model} = this.formModel();
+    const canWriteEpubSeries = this.libraryType() === LibraryType.Book && this.epubWriteEnabled();
+    const trimmedSeries = epubSeriesName.trim();
+    const trimmedVol = epubVolumeIndex.trim();
+    const epubSeriesChanged = canWriteEpubSeries && (
+      trimmedSeries !== this.initialEpubSeriesName ||
+      (trimmedSeries !== '' && trimmedVol !== this.initialEpubVolumeIndex)
+    );
 
     const payload: Chapter = {
       ...this.chapter(),
       ...model,
       releaseDate: model.releaseDate === '' ? NULL_DATE : model.releaseDate + 'T00:00:00',
+      ...(canWriteEpubSeries ? {epubSeriesName: trimmedSeries, epubVolumeIndex: trimmedVol} : {}),
     };
 
     writeFieldLocks(payload, this.locks);
@@ -263,7 +303,12 @@ export class EditChapterModalComponent implements OnInit {
         ? this.uploadService.updateChapterCoverImage(this.chapter().id, this.selectedCover, true).pipe(map(() => vol))
         : of(vol))
     ).subscribe((c) => {
-      this.chapter.set(c);
+      if (c) {
+        this.chapter.set(c);
+      }
+      if (epubSeriesChanged) {
+        this.toastr.info(translate('edit-chapter-modal.epub-regroup-queued'));
+      }
       const needsCoverUpdate = this.coverImageDirty || this.coverImageReset;
       this.modal.close(modalSaved(this.chapter(), needsCoverUpdate));
     });
@@ -361,4 +406,5 @@ export class EditChapterModalComponent implements OnInit {
   protected readonly Tabs = Tabs;
   protected readonly Action = Action;
   protected readonly PersonRole = PersonRole;
+  protected readonly LibraryType = LibraryType;
 }

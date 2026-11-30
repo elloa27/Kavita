@@ -610,6 +610,283 @@ public class EpubMetadataWriterTests(ITestOutputHelper testOutputHelper) : Abstr
         }
     }
 
+    [Fact]
+    public async Task RegroupScannerIntegration_GroupTwoStandaloneBooksAcrossFolders_IntoNewSeries()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "BookLib");
+            var folderA = Path.Join(libraryRoot, "BookA");
+            var folderB = Path.Join(libraryRoot, "BookB");
+            Directory.CreateDirectory(folderA);
+            Directory.CreateDirectory(folderB);
+
+            var epubA = Path.Join(folderA, "alpha.epub");
+            var epubB = Path.Join(folderB, "beta.epub");
+            CreateSyntheticEpub(epubA, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epubB, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            await writer.WriteMetadataToFileAsync(epubA, new EpubMetadataWriteRequest { Title = "외톨이 소녀" });
+            await writer.WriteMetadataToFileAsync(epubB, new EpubMetadataWriteRequest { Title = "외톨이 소년" });
+            ScannerHelper.Backdate(libraryRoot, TimeSpan.FromMinutes(10));
+
+            var bookLibrary = new LibraryBuilder("NovelLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("bookadmin", "bookadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book, true, false);
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            var initialSeries = await context.Series
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .ToListAsync();
+            Assert.Equal(2, initialSeries.Count);
+
+            var chapA = initialSeries.Single(s => s.Name == "외톨이 소녀").Volumes.SelectMany(v => v.Chapters).Single();
+            var chapB = initialSeries.Single(s => s.Name == "외톨이 소년").Volumes.SelectMany(v => v.Chapters).Single();
+
+            var infoBefore = await writer.GetChapterEpubSeriesInfoAsync(chapA.Id);
+            Assert.NotNull(infoBefore);
+            Assert.True(infoBefore!.WriteMetadataEnabled);
+            Assert.Equal(string.Empty, infoBefore.SeriesName);
+            Assert.Equal(string.Empty, infoBefore.VolumeIndex);
+
+            // Group first book into a brand-new series as Volume 1
+            Assert.True(await writer.ApplyChapterMetadataAndRegroupIfNeededAsync(chapA.Id, "청춘 연대기", "1"));
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            // Group second book into the same series leaving VolumeIndex blank -> auto-assigned Volume 2
+            var chapBAfterFirstScan = await context.Series
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .Where(s => s.LibraryId == bookLibrary.Id && s.Name == "외톨이 소년")
+                .SelectMany(s => s.Volumes.SelectMany(v => v.Chapters))
+                .SingleAsync();
+
+            Assert.True(await writer.ApplyChapterMetadataAndRegroupIfNeededAsync(chapBAfterFirstScan.Id, "청춘 연대기", ""));
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            var finalSeries = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .ToListAsync();
+
+            var merged = Assert.Single(finalSeries);
+            Assert.Equal("청춘 연대기", merged.Name);
+            Assert.Equal(["1", "2"], merged.Volumes.OrderBy(v => v.MinNumber).Select(v => v.Name).ToArray());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RegroupScannerIntegration_AddBookToExistingLooseLeafSeries_AndMergeSeriesIntoExisting()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "BookLib");
+            var f1 = Path.Join(libraryRoot, "Dungeon1");
+            var f2 = Path.Join(libraryRoot, "Dungeon2");
+            var f3 = Path.Join(libraryRoot, "Dungeon3");
+            Directory.CreateDirectory(f1);
+            Directory.CreateDirectory(f2);
+            Directory.CreateDirectory(f3);
+
+            var epub1 = Path.Join(f1, "d1.epub");
+            var epub2 = Path.Join(f2, "d2.epub");
+            var epub3 = Path.Join(f3, "d3.epub");
+            CreateSyntheticEpub(epub1, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epub2, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epub3, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            await writer.WriteMetadataToFileAsync(epub1, new EpubMetadataWriteRequest { Title = "던전 탐험기" });
+            await writer.WriteMetadataToFileAsync(epub2, new EpubMetadataWriteRequest { Title = "던전 탐험기 외전" });
+            await writer.WriteMetadataToFileAsync(epub3, new EpubMetadataWriteRequest { Title = "던전 탐험기 완결편" });
+            ScannerHelper.Backdate(libraryRoot, TimeSpan.FromMinutes(10));
+
+            var bookLibrary = new LibraryBuilder("NovelLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("bookadmin", "bookadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book, true, false);
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            // 1. Add "던전 탐험기 외전" to existing standalone "던전 탐험기" via Chapter edit
+            var chap2 = await context.Series
+                .Where(s => s.LibraryId == bookLibrary.Id && s.Name == "던전 탐험기 외전")
+                .SelectMany(s => s.Volumes.SelectMany(v => v.Chapters))
+                .SingleAsync();
+
+            Assert.True(await writer.ApplyChapterMetadataAndRegroupIfNeededAsync(chap2.Id, "던전 탐험기", ""));
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            // 2. Merge "던전 탐험기 완결편" into "던전 탐험기" via Series rename merge
+            var series3 = await context.Series.SingleAsync(s => s.LibraryId == bookLibrary.Id && s.Name == "던전 탐험기 완결편");
+            var mergedTargetId = await writer.MergeSeriesIntoExistingAsync(series3.Id, "던전 탐험기");
+            Assert.NotNull(mergedTargetId);
+
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            var remaining = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .ToListAsync();
+
+            var merged = Assert.Single(remaining);
+            Assert.Equal("던전 탐험기", merged.Name);
+            Assert.Equal(["1", "2", "3"], merged.Volumes.OrderBy(v => v.MinNumber).Select(v => v.Name).ToArray());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RegroupScannerIntegration_SplitBookWithVolumeInTitleOutOfSeries_StaysStandaloneEvenOnForceScan()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "BookLib");
+            var seriesFolder = Path.Join(libraryRoot, "Overlord");
+            Directory.CreateDirectory(seriesFolder);
+
+            var epub1 = Path.Join(seriesFolder, "Overlord Vol. 1.epub");
+            var epub2 = Path.Join(seriesFolder, "Overlord Vol. 2.epub");
+            CreateSyntheticEpub(epub1, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epub2, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            await writer.WriteMetadataToFileAsync(epub1, new EpubMetadataWriteRequest
+            {
+                Title = "오버로드 Vol. 1",
+                SeriesName = "오버로드",
+                VolumeIndex = "1",
+            });
+            await writer.WriteMetadataToFileAsync(epub2, new EpubMetadataWriteRequest
+            {
+                Title = "오버로드 Vol. 2",
+                SeriesName = "오버로드",
+                VolumeIndex = "2",
+            });
+            ScannerHelper.Backdate(libraryRoot, TimeSpan.FromMinutes(10));
+
+            var bookLibrary = new LibraryBuilder("NovelLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("bookadmin", "bookadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book, true, false);
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            var grouped = await context.Series
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.LibraryId == bookLibrary.Id);
+            Assert.Equal("오버로드", grouped.Name);
+            Assert.Equal(2, grouped.Volumes.Count);
+
+            var vol2Chapter = grouped.Volumes.Single(v => v.Name == "2").Chapters.Single();
+            var vol2Info = await writer.GetChapterEpubSeriesInfoAsync(vol2Chapter.Id);
+            Assert.Equal("오버로드", vol2Info!.SeriesName);
+            Assert.Equal("2", vol2Info.VolumeIndex);
+
+            // Split Vol. 2 out to standalone by clearing SeriesName
+            Assert.True(await writer.ApplyChapterMetadataAndRegroupIfNeededAsync(vol2Chapter.Id, "", ""));
+            context.ChangeTracker.Clear();
+
+            // Incremental scan splits it into a standalone series
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            var afterIncremental = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .OrderBy(s => s.Name)
+                .ToListAsync();
+
+            Assert.Equal(2, afterIncremental.Count);
+            Assert.Contains(afterIncremental, s => s.Name == "오버로드" && s.Volumes.Count == 1);
+            Assert.Contains(afterIncremental, s => s.Name == "오버로드 Vol. 2" && s.Volumes.All(v => Math.Abs(v.MinNumber - Parser.LooseLeafVolumeNumber) < 0.01f));
+
+            // Force scan must NOT re-merge "오버로드 Vol. 2" back into "오버로드" despite "Vol. 2" in title & filename!
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: true);
+            context.ChangeTracker.Clear();
+
+            var afterForce = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .ToListAsync();
+
+            Assert.Equal(2, afterForce.Count);
+            Assert.Contains(afterForce, s => s.Name == "오버로드" && s.Volumes.Count == 1);
+            Assert.Contains(afterForce, s => s.Name == "오버로드 Vol. 2");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
     private static ScannerService CreateBookScannerService(IUnitOfWork unitOfWork, DirectoryService ds, IFileSystem fs, IMapper mapper)
     {
         var eventHub = Substitute.For<IEventHub>();

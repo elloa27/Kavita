@@ -1,7 +1,7 @@
 import {inject, Injectable} from '@angular/core';
 import {environment} from "../../environments/environment";
 import {HttpClient} from "@angular/common/http";
-import {Chapter} from "../_models/chapter";
+import {Chapter, ChapterEpubSeriesInfo} from "../_models/chapter";
 import {ChapterDetailPlus} from "../_models/chapter-detail-plus";
 
 @Injectable({
@@ -15,6 +15,10 @@ export class ChapterService {
 
   getChapterMetadata(chapterId: number) {
     return this.httpClient.get<Chapter>(this.baseUrl + 'chapter?chapterId=' + chapterId);
+  }
+
+  getEpubSeriesInfo(chapterId: number) {
+    return this.httpClient.get<ChapterEpubSeriesInfo>(this.baseUrl + 'chapter/epub-series-info?chapterId=' + chapterId);
   }
 
   deleteChapter(chapterId: number) {

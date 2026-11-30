@@ -1715,7 +1715,15 @@
         "range-hours": "{{value}} {{hourWord}}",
         "read-time-label": "읽는 시간",
         "files-label": "파일",
-        "external-ids-tab": "{{tabs.external-ids-tab}}"
+        "external-ids-tab": "{{tabs.external-ids-tab}}",
+        "epub-series-name-label": "시리즈 이름 (EPUB)",
+        "epub-series-name-placeholder": "시리즈 이름 입력 또는 선택 (비워두면 단독 도서)",
+        "epub-series-name-tooltip": "기존 시리즈를 선택하거나 새 시리즈 이름을 입력하면 시리즈로 묶이며, 비우고 저장하면 단독 도서로 분리됩니다.",
+        "epub-volume-index-label": "권 번호",
+        "epub-volume-index-placeholder": "1",
+        "epub-volume-index-tooltip": "시리즈 내 권 번호 (비워두면 자동 부여)",
+        "epub-write-disabled-hint": "라이브러리 설정 → 고급에서 'EPUB 파일에 메타데이터 직접 기록'을 켜면 시리즈 묶기·편입·분리를 사용할 수 있습니다.",
+        "epub-regroup-queued": "EPUB 시리즈 정보를 기록하고 라이브러리 재스캔을 시작했습니다."
     },
     "edit-volume-modal": {
         "title": "편집",

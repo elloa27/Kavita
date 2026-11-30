@@ -41,6 +41,46 @@
           </div>
         </div>
 
+        @if (libraryType() === LibraryType.Book && epubSeriesInfoLoaded()) {
+          @if (epubWriteEnabled()) {
+            <div class="row">
+              <div class="col-md-9 col-sm-12 mb-3">
+                <app-setting-item [title]="t('epub-series-name-label')" [subtitle]="t('epub-series-name-tooltip')"
+                                  [showEdit]="false" [toggleOnViewClick]="false" [control]="formGroup.epubSeriesName">
+                  <ng-template #view>
+                    <input class="form-control" [formField]="formGroup.epubSeriesName" type="text"
+                           list="epub-library-series-list"
+                           [placeholder]="t('epub-series-name-placeholder')"
+                           [appFormField]="formGroup.epubSeriesName">
+                    <datalist id="epub-library-series-list">
+                      @for (name of existingLibrarySeriesNames(); track name) {
+                        <option [value]="name"></option>
+                      }
+                    </datalist>
+                  </ng-template>
+                </app-setting-item>
+              </div>
+
+              <div class="col-md-3 col-sm-12 mb-3">
+                <app-setting-item [title]="t('epub-volume-index-label')" [subtitle]="t('epub-volume-index-tooltip')"
+                                  [showEdit]="false" [toggleOnViewClick]="false" [control]="formGroup.epubVolumeIndex">
+                  <ng-template #view>
+                    <input class="form-control" [formField]="formGroup.epubVolumeIndex" type="text"
+                           [placeholder]="t('epub-volume-index-placeholder')"
+                           [appFormField]="formGroup.epubVolumeIndex">
+                  </ng-template>
+                </app-setting-item>
+              </div>
+            </div>
+          } @else {
+            <div class="row">
+              <div class="col-12 mb-3 text-muted small">
+                {{t('epub-write-disabled-hint')}}
+              </div>
+            </div>
+          }
+        }
+
         <div class="row">
           <div class="col-md-9 col-sm-12 mb-3">
             <app-setting-item [title]="t('isbn-label')" [showEdit]="false" [toggleOnViewClick]="false" [control]="formGroup.isbn">

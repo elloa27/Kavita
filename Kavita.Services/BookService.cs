@@ -693,6 +693,12 @@ public partial class BookService(
             case "calibre:series_index":
                 info.Volume = item.Content;
                 break;
+            case "kavita:standalone":
+                if (string.Equals(item.Content?.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    info.IsStandalone = true;
+                }
+                break;
         }
     }
 
@@ -756,6 +762,12 @@ public partial class BookService(
 
     private static void ApplySeriesFallbacks(ComicInfo info, string filePath)
     {
+        if (info.IsStandalone)
+        {
+            info.Count = 1;
+            return;
+        }
+
         // If this is a single book and not a collection, set publication status to Completed
         if (string.IsNullOrEmpty(info.Volume) &&
             Parser.IsLooseLeafVolume(Parser.ParseVolume(filePath, LibraryType.Manga)))

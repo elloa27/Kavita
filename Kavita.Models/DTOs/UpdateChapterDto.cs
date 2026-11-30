@@ -98,6 +98,17 @@ public sealed record UpdateChapterDto : IUpdateExternalMetadataIds
     /// <remarks>This should not be confused with Title which is used for special filenames.</remarks>
     public string TitleName { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Optional EPUB series name override for Book libraries with EPUB metadata write-back enabled.
+    /// Null leaves series membership unchanged; empty string splits the book out as a standalone item.
+    /// </summary>
+    public string? EpubSeriesName { get; set; }
+
+    /// <summary>
+    /// Optional EPUB volume/series index override (e.g. "1", "2", "1.5") for Book libraries.
+    /// </summary>
+    public string? EpubVolumeIndex { get; set; }
+
     public int? AniListId { get; set; }
     public long? MalId { get; set; }
     public int? HardcoverId { get; set; }

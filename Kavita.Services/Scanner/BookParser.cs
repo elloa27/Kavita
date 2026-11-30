@@ -42,7 +42,7 @@ public class BookParser(IDirectoryService directoryService, IBookService bookSer
         }
 
         // This catches when original library type is Manga/Comic and when parsing with non
-        if (!Parser.IsLooseLeafVolume(Parser.ParseVolume(info.Series, type)))
+        if (comicInfo?.IsStandalone != true && !Parser.IsLooseLeafVolume(Parser.ParseVolume(info.Series, type)))
         {
             var parsedVolumeFromTitle = Parser.ParseVolume(info.Title, type);
             var parsedVolumeFromSeries = Parser.ParseVolume(info.Series, type);

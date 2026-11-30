@@ -15,6 +15,7 @@ using Kavita.API.Database;
 using Kavita.API.Services;
 using Kavita.Common.Extensions;
 using Kavita.Common.Helpers;
+using Kavita.Models.DTOs;
 using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
 using Kavita.Models.Entities.Person;
@@ -210,6 +211,14 @@ public class EpubMetadataWriter(
             }
         }
 
+        if (updatedChapterIds.Count > 0 && !string.Equals(series.OriginalName, series.Name, StringComparison.Ordinal))
+        {
+            series.OriginalName = series.Name;
+            series.NormalizedOriginalName = series.NormalizedName;
+            unitOfWork.SeriesRepository.Update(series);
+            anyDbChanges = true;
+        }
+
         if (anyDbChanges)
         {
             await unitOfWork.CommitAsync(ct);
@@ -282,6 +291,263 @@ public class EpubMetadataWriter(
         {
             UpdateMaxVersion(CompletedCoverVersions, chapterId, runVersion);
         }
+    }
+
+    public async Task<ChapterEpubSeriesInfoDto?> GetChapterEpubSeriesInfoAsync(int chapterId, CancellationToken ct = default)
+    {
+        var chapter = await LoadChapterGraphAsync(chapterId, ct);
+        if (chapter == null) return null;
+
+        var series = chapter.Volume.Series;
+        if (series.Library.Type != LibraryType.Book)
+        {
+            return new ChapterEpubSeriesInfoDto { WriteMetadataEnabled = false };
+        }
+
+        var writeEnabled = await epubSettingsService.IsWriteEnabledForLibraryAsync(series.LibraryId, ct);
+        var totalChaptersInSeries = await unitOfWork.DataContext.Chapter
+            .AsNoTracking()
+            .CountAsync(c => c.Volume.SeriesId == series.Id, ct);
+
+        var (currentSeriesName, currentVolumeIndex, isGrouped) =
+            GetCurrentChapterSeriesState(chapter, chapter.Volume, series, totalChaptersInSeries);
+
+        var existingNames = await unitOfWork.DataContext.Series
+            .AsNoTracking()
+            .Where(s => s.LibraryId == series.LibraryId && (isGrouped || s.Id != series.Id))
+            .OrderBy(s => s.Name)
+            .Select(s => s.Name)
+            .Distinct()
+            .ToListAsync(ct);
+
+        return new ChapterEpubSeriesInfoDto
+        {
+            WriteMetadataEnabled = writeEnabled,
+            SeriesName = currentSeriesName,
+            VolumeIndex = currentVolumeIndex,
+            ExistingLibrarySeriesNames = existingNames,
+        };
+    }
+
+    public async Task<bool> ApplyChapterMetadataAndRegroupIfNeededAsync(int chapterId, string? epubSeriesName,
+        string? epubVolumeIndex, CancellationToken ct = default)
+    {
+        if (epubSeriesName == null && epubVolumeIndex == null)
+        {
+            EnqueueChapterMetadataWrite(chapterId);
+            return false;
+        }
+
+        var chapter = await LoadChapterGraphAsync(chapterId, ct);
+        if (chapter == null) return false;
+
+        var series = chapter.Volume.Series;
+        var library = series.Library;
+        if (library.Type != LibraryType.Book) return false;
+
+        var (writeEnabled, backupEnabled) = await epubSettingsService.GetLibrarySettingsAsync(library.Id, ct);
+        if (!writeEnabled) return false;
+
+        var epubFiles = chapter.Files
+            .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
+            .ToList();
+        if (epubFiles.Count == 0) return false;
+
+        var totalChaptersInSeries = await unitOfWork.DataContext.Chapter
+            .AsNoTracking()
+            .CountAsync(c => c.Volume.SeriesId == series.Id, ct);
+
+        var (currentSeriesName, currentVolumeIndex, _) =
+            GetCurrentChapterSeriesState(chapter, chapter.Volume, series, totalChaptersInSeries);
+
+        var targetSeriesName = (epubSeriesName ?? currentSeriesName).Trim();
+        var requestedVolIndex = (epubVolumeIndex ?? currentVolumeIndex).Trim();
+
+        Series? existingTargetSeries = null;
+        string effectiveSeriesName;
+        string effectiveVolIndex;
+
+        if (string.IsNullOrEmpty(targetSeriesName))
+        {
+            effectiveSeriesName = string.Empty;
+            effectiveVolIndex = string.Empty;
+        }
+        else
+        {
+            var normalizedTarget = targetSeriesName.ToNormalized();
+            existingTargetSeries = await unitOfWork.DataContext.Series
+                .AsNoTracking()
+                .FirstOrDefaultAsync(s =>
+                    s.LibraryId == library.Id &&
+                    (s.NormalizedName == normalizedTarget || s.NormalizedLocalizedName == normalizedTarget), ct);
+
+            effectiveSeriesName = existingTargetSeries?.Name ?? targetSeriesName;
+            effectiveVolIndex = !string.IsNullOrEmpty(requestedVolIndex)
+                ? requestedVolIndex
+                : await NextAvailableVolumeIndexAsync(library.Id, existingTargetSeries, series.Id, chapter.Id, ct);
+        }
+
+        var regroupNeeded = !string.Equals(effectiveSeriesName, currentSeriesName, StringComparison.Ordinal) ||
+                            !string.Equals(effectiveVolIndex, currentVolumeIndex, StringComparison.Ordinal);
+
+        if (!regroupNeeded)
+        {
+            EnqueueChapterMetadataWrite(chapterId);
+            return false;
+        }
+
+        var baseRequest = BuildChapterWriteRequest(chapter, chapter.Volume, series);
+        var request = string.IsNullOrEmpty(effectiveSeriesName)
+            ? baseRequest with
+            {
+                SeriesName = string.Empty,
+                SeriesSortName = null,
+                VolumeIndex = string.Empty,
+                ForceStandalone = true,
+            }
+            : baseRequest with
+            {
+                SeriesName = effectiveSeriesName,
+                SeriesSortName = existingTargetSeries?.SortName,
+                VolumeIndex = effectiveVolIndex,
+                ForceStandalone = false,
+            };
+
+        var updatedChapterIds = new List<int>();
+        var anyWritten = false;
+
+        foreach (var mangaFile in epubFiles)
+        {
+            var backupPath = backupEnabled ? ResolveBackupPath(library, mangaFile) : null;
+            if (await WriteMetadataToFileAsync(mangaFile.FilePath, request, backupPath, ct))
+            {
+                MarkMangaFileDirtyForRescan(mangaFile);
+                anyWritten = true;
+            }
+        }
+
+        if (!anyWritten) return false;
+        updatedChapterIds.Add(chapter.Id);
+
+        if (existingTargetSeries != null && existingTargetSeries.Id != series.Id)
+        {
+            var targetUpdatedIds = await EnsureTargetSeriesPreparedForMergeAsync(
+                existingTargetSeries.Id, backupEnabled, promoteSingleLooseLeafToVolOne: effectiveVolIndex != "1", ct);
+            updatedChapterIds.AddRange(targetUpdatedIds);
+        }
+
+        await unitOfWork.CommitAsync(ct);
+        cacheService.CleanupChapters(updatedChapterIds.Distinct().ToArray());
+        TryEnqueueLibraryRescan(library.Id);
+        return true;
+    }
+
+    public async Task<int?> MergeSeriesIntoExistingAsync(int sourceSeriesId, string targetSeriesName, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(targetSeriesName)) return null;
+
+        var sourceSeries = await LoadSeriesGraphAsync(sourceSeriesId, ct);
+        if (sourceSeries == null || sourceSeries.Library.Type != LibraryType.Book) return null;
+
+        var (writeEnabled, backupEnabled) = await epubSettingsService.GetLibrarySettingsAsync(sourceSeries.LibraryId, ct);
+        if (!writeEnabled) return null;
+
+        var normalizedTarget = targetSeriesName.Trim().ToNormalized();
+        var targetStub = await unitOfWork.DataContext.Series
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s =>
+                s.LibraryId == sourceSeries.LibraryId &&
+                s.Id != sourceSeriesId &&
+                (s.NormalizedName == normalizedTarget || s.NormalizedLocalizedName == normalizedTarget), ct);
+        if (targetStub == null) return null;
+
+        var targetSeries = await LoadSeriesGraphAsync(targetStub.Id, ct);
+        if (targetSeries == null) return null;
+
+        var updatedChapterIds = new List<int>();
+        var promotedIds = await EnsureTargetSeriesPreparedForMergeAsync(
+            targetSeries.Id, backupEnabled, promoteSingleLooseLeafToVolOne: true, ct);
+        updatedChapterIds.AddRange(promotedIds);
+
+        var usedVolumes = targetSeries.Volumes
+            .Where(v => !v.MinNumber.Is(Parser.LooseLeafVolumeNumber) && !v.MaxNumber.Is(Parser.SpecialVolumeNumber) && v.MinNumber > 0)
+            .Select(v => v.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (promotedIds.Count > 0)
+        {
+            usedVolumes.Add("1");
+        }
+
+        var maxTargetVol = targetSeries.Volumes
+            .Where(v => !v.MinNumber.Is(Parser.LooseLeafVolumeNumber) && !v.MaxNumber.Is(Parser.SpecialVolumeNumber) && v.MinNumber > 0)
+            .Select(v => v.MaxNumber)
+            .DefaultIfEmpty(promotedIds.Count > 0 ? 1f : 0f)
+            .Max();
+        var nextVol = Math.Max(1, (int)MathF.Floor(maxTargetVol) + 1);
+
+        var orderedSourceChapters = sourceSeries.Volumes
+            .OrderBy(v => v.MinNumber.Is(Parser.LooseLeafVolumeNumber) ? float.MaxValue : v.MinNumber)
+            .SelectMany(v => v.Chapters.OrderBy(c => c.SortOrder).ThenBy(c => c.Id).Select(c => (Volume: v, Chapter: c)))
+            .ToList();
+
+        var anySourceWritten = false;
+        foreach (var (volume, chapter) in orderedSourceChapters)
+        {
+            var epubFiles = chapter.Files
+                .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
+                .ToList();
+            if (epubFiles.Count == 0) continue;
+
+            var candidateVol = ResolveChapterVolumeIndex(chapter, volume);
+            string assignedVol;
+            if (!string.IsNullOrEmpty(candidateVol) && usedVolumes.Add(candidateVol))
+            {
+                assignedVol = candidateVol;
+            }
+            else
+            {
+                while (!usedVolumes.Add(nextVol.ToString(CultureInfo.InvariantCulture)))
+                {
+                    nextVol++;
+                }
+
+                assignedVol = nextVol.ToString(CultureInfo.InvariantCulture);
+                nextVol++;
+            }
+
+            var request = new EpubMetadataWriteRequest
+            {
+                SeriesName = targetSeries.Name,
+                SeriesSortName = targetSeries.SortName,
+                VolumeIndex = assignedVol,
+                ForceStandalone = false,
+            };
+
+            var chapterWritten = false;
+            foreach (var mangaFile in epubFiles)
+            {
+                var backupPath = backupEnabled ? ResolveBackupPath(sourceSeries.Library, mangaFile) : null;
+                if (await WriteMetadataToFileAsync(mangaFile.FilePath, request, backupPath, ct))
+                {
+                    MarkMangaFileDirtyForRescan(mangaFile);
+                    chapterWritten = true;
+                    anySourceWritten = true;
+                }
+            }
+
+            if (chapterWritten)
+            {
+                updatedChapterIds.Add(chapter.Id);
+            }
+        }
+
+        if (!anySourceWritten) return null;
+
+        await unitOfWork.CommitAsync(ct);
+        cacheService.CleanupChapters(updatedChapterIds.Distinct().ToArray());
+        TryEnqueueLibraryRescan(sourceSeries.LibraryId);
+        return targetSeries.Id;
     }
 
     public async Task<bool> WriteMetadataToFileAsync(string epubPath, EpubMetadataWriteRequest request,
@@ -632,7 +898,7 @@ public class EpubMetadataWriter(
     {
         var existingCollections = metadata.Elements()
             .Where(e => e.Name.LocalName == "meta" && (string?)e.Attribute("property") == "belongs-to-collection")
-            .Where(e => IsSeriesCollectionMeta(metadata, e))
+            .Where(e => request.ForceStandalone || IsSeriesCollectionMeta(metadata, e))
             .ToList();
 
         string? collectionId = (string?)existingCollections.FirstOrDefault()?.Attribute("id");
@@ -640,12 +906,14 @@ public class EpubMetadataWriter(
         if (request.SeriesName != null)
         {
             RemoveLegacyMetaByName(metadata, "calibre:series");
-            RemoveElementsAndRefines(metadata, existingCollections, preserveGroupPosition: request.VolumeIndex == null,
+            RemoveElementsAndRefines(metadata, existingCollections, preserveGroupPosition: request.VolumeIndex == null && !request.ForceStandalone,
                 preservedGroupPositionOut: out var preservedGroupPos);
 
             var trimmedSeries = request.SeriesName.Trim();
             if (!string.IsNullOrEmpty(trimmedSeries))
             {
+                RemoveLegacyMetaByName(metadata, "kavita:standalone");
+
                 metadata.Add(new XElement(pkgNs + "meta",
                     new XAttribute("name", "calibre:series"),
                     new XAttribute("content", trimmedSeries)));
@@ -671,6 +939,19 @@ public class EpubMetadataWriter(
             else
             {
                 collectionId = null;
+                if (request.ForceStandalone)
+                {
+                    RemoveLegacyMetaByName(metadata, "kavita:standalone");
+                    metadata.Add(new XElement(pkgNs + "meta",
+                        new XAttribute("name", "kavita:standalone"),
+                        new XAttribute("content", "true")));
+
+                    var titleId = (string?)mainTitle?.Attribute("id");
+                    if (!string.IsNullOrWhiteSpace(titleId))
+                    {
+                        RemoveRefinesByProperty(metadata, $"#{titleId}", "file-as");
+                    }
+                }
             }
         }
 
@@ -1197,6 +1478,179 @@ public class EpubMetadataWriter(
 
         unitOfWork.DataContext.Entry(mangaFile).State = EntityState.Modified;
         unitOfWork.ChapterRepository.Update(chapter);
+    }
+
+    private void MarkMangaFileDirtyForRescan(MangaFile mangaFile)
+    {
+        // Setting Bytes = -1 forces FolderChangeCheck.IsUnchanged and ParseFiles to re-parse this epub on incremental scan
+        mangaFile.Bytes = -1;
+        if (File.Exists(mangaFile.FilePath))
+        {
+            mangaFile.KoreaderHash = KoreaderHelper.HashContents(mangaFile.FilePath);
+        }
+
+        unitOfWork.DataContext.Entry(mangaFile).State = EntityState.Modified;
+    }
+
+    private void TryEnqueueLibraryRescan(int libraryId)
+    {
+        try
+        {
+            lock (TaskScheduler.ScanRequestLock)
+            {
+                ScanJobQueue.Enqueue<ITaskScheduler>(t => t.EnqueueScanLibrary(libraryId, false));
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            logger.LogDebug(ex, "[EpubMetadataWriter] Hangfire JobStorage not initialized; skipping automatic rescan enqueue for library {LibraryId}", libraryId);
+        }
+    }
+
+    private static (string SeriesName, string VolumeIndex, bool IsGrouped) GetCurrentChapterSeriesState(
+        Chapter chapter, Volume volume, Series series, int totalChaptersInSeries)
+    {
+        var effectiveTitle = !string.IsNullOrWhiteSpace(chapter.TitleName)
+            ? chapter.TitleName.Trim()
+            : chapter.Title?.Trim();
+        var explicitVol = ResolveChapterVolumeIndex(chapter, volume);
+
+        var isGrouped = !volume.MinNumber.Is(Parser.LooseLeafVolumeNumber)
+                        || totalChaptersInSeries > 1
+                        || (!string.IsNullOrWhiteSpace(effectiveTitle) &&
+                            !string.Equals(series.Name.Trim(), effectiveTitle, StringComparison.Ordinal));
+
+        if (!isGrouped)
+        {
+            return (string.Empty, string.Empty, false);
+        }
+
+        return (series.Name, explicitVol ?? string.Empty, true);
+    }
+
+    private async Task<string> NextAvailableVolumeIndexAsync(int libraryId, Series? existingTargetSeries,
+        int currentSeriesId, int currentChapterId, CancellationToken ct)
+    {
+        if (existingTargetSeries == null)
+        {
+            return "1";
+        }
+
+        var volumes = await unitOfWork.DataContext.Volume
+            .AsNoTracking()
+            .Include(v => v.Chapters)
+            .Where(v => v.SeriesId == existingTargetSeries.Id)
+            .ToListAsync(ct);
+
+        var numberedMax = volumes
+            .Where(v => !v.MinNumber.Is(Parser.LooseLeafVolumeNumber) && !v.MaxNumber.Is(Parser.SpecialVolumeNumber) && v.MinNumber > 0)
+            .Where(v => v.Chapters.Any(c => c.Id != currentChapterId))
+            .Select(v => v.MaxNumber)
+            .DefaultIfEmpty(0f)
+            .Max();
+
+        if (numberedMax > 0f)
+        {
+            return ((int)MathF.Floor(numberedMax) + 1).ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (existingTargetSeries.Id != currentSeriesId && volumes.SelectMany(v => v.Chapters).Any(c => c.Id != currentChapterId))
+        {
+            // Target series currently holds an unnumbered loose-leaf book which will be promoted to Volume 1
+            return "2";
+        }
+
+        return "1";
+    }
+
+    private async Task<List<int>> EnsureTargetSeriesPreparedForMergeAsync(int targetSeriesId, bool backupEnabled,
+        bool promoteSingleLooseLeafToVolOne, CancellationToken ct)
+    {
+        var updatedIds = new List<int>();
+        var targetSeries = await LoadSeriesGraphAsync(targetSeriesId, ct);
+        if (targetSeries == null) return updatedIds;
+
+        var allChapters = targetSeries.Volumes.SelectMany(v => v.Chapters).ToList();
+        var isSingleLooseLeaf = allChapters.Count == 1 &&
+                                targetSeries.Volumes.All(v => v.MinNumber.Is(Parser.LooseLeafVolumeNumber));
+
+        if (promoteSingleLooseLeafToVolOne && isSingleLooseLeaf)
+        {
+            var chapter = allChapters[0];
+            var epubFiles = chapter.Files
+                .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
+                .ToList();
+
+            var promoteReq = new EpubMetadataWriteRequest
+            {
+                SeriesName = targetSeries.Name,
+                SeriesSortName = targetSeries.SortName,
+                VolumeIndex = "1",
+                ForceStandalone = false,
+            };
+
+            var promoted = false;
+            foreach (var mf in epubFiles)
+            {
+                var backupPath = backupEnabled ? ResolveBackupPath(targetSeries.Library, mf) : null;
+                if (await WriteMetadataToFileAsync(mf.FilePath, promoteReq, backupPath, ct))
+                {
+                    MarkMangaFileDirtyForRescan(mf);
+                    promoted = true;
+                }
+            }
+
+            if (promoted)
+            {
+                if (!string.Equals(targetSeries.OriginalName, targetSeries.Name, StringComparison.Ordinal))
+                {
+                    targetSeries.OriginalName = targetSeries.Name;
+                    targetSeries.NormalizedOriginalName = targetSeries.NormalizedName;
+                    unitOfWork.SeriesRepository.Update(targetSeries);
+                }
+
+                updatedIds.Add(chapter.Id);
+            }
+
+            return updatedIds;
+        }
+
+        if (!string.Equals(targetSeries.OriginalName, targetSeries.Name, StringComparison.Ordinal))
+        {
+            foreach (var volume in targetSeries.Volumes)
+            {
+                foreach (var chapter in volume.Chapters)
+                {
+                    var epubFiles = chapter.Files
+                        .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
+                        .ToList();
+                    if (epubFiles.Count == 0) continue;
+
+                    var req = BuildSeriesWriteRequestForChapter(targetSeries, volume, chapter, includeSeriesMetadata: false, allChapters);
+                    var written = false;
+                    foreach (var mf in epubFiles)
+                    {
+                        var backupPath = backupEnabled ? ResolveBackupPath(targetSeries.Library, mf) : null;
+                        if (await WriteMetadataToFileAsync(mf.FilePath, req, backupPath, ct))
+                        {
+                            UpdateMangaFileTimestamps(mf, chapter, targetSeries);
+                            written = true;
+                        }
+                    }
+
+                    if (written)
+                    {
+                        updatedIds.Add(chapter.Id);
+                    }
+                }
+            }
+
+            targetSeries.OriginalName = targetSeries.Name;
+            targetSeries.NormalizedOriginalName = targetSeries.NormalizedName;
+            unitOfWork.SeriesRepository.Update(targetSeries);
+        }
+
+        return updatedIds;
     }
 
     private string ResolveBackupPath(Library library, MangaFile mangaFile)

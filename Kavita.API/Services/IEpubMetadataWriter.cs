@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Kavita.Models.DTOs;
 
 namespace Kavita.API.Services;
 
@@ -29,6 +30,7 @@ public sealed record EpubMetadataWriteRequest
     public string? SeriesName { get; init; }
     public string? SeriesSortName { get; init; }
     public string? VolumeIndex { get; init; }
+    public bool ForceStandalone { get; init; }
     public string? CoverImagePath { get; init; }
 }
 
@@ -41,6 +43,10 @@ public interface IEpubMetadataWriter
     Task WriteChapterMetadataAsync(int chapterId, long expectedVersion = 0, CancellationToken ct = default);
     Task WriteSeriesMetadataAsync(int seriesId, bool includeSeriesMetadata = true, long expectedVersion = 0, CancellationToken ct = default);
     Task WriteChapterCoverAsync(int chapterId, long expectedVersion = 0, CancellationToken ct = default);
+
+    Task<ChapterEpubSeriesInfoDto?> GetChapterEpubSeriesInfoAsync(int chapterId, CancellationToken ct = default);
+    Task<bool> ApplyChapterMetadataAndRegroupIfNeededAsync(int chapterId, string? epubSeriesName, string? epubVolumeIndex, CancellationToken ct = default);
+    Task<int?> MergeSeriesIntoExistingAsync(int sourceSeriesId, string targetSeriesName, CancellationToken ct = default);
 
     Task<bool> WriteMetadataToFileAsync(string epubPath, EpubMetadataWriteRequest request,
         string? backupDestinationPath = null, CancellationToken ct = default);

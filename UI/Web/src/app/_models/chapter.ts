@@ -106,4 +106,14 @@ export interface Chapter extends IHasCast, IHasReadingTime, IHasCover, IHasProgr
   titleNameLocked: boolean;
   sortOrderLocked: boolean;
   releaseDateLocked: boolean;
+
+  epubSeriesName?: string;
+  epubVolumeIndex?: string;
+}
+
+export interface ChapterEpubSeriesInfo {
+  writeMetadataEnabled: boolean;
+  seriesName: string;
+  volumeIndex: string;
+  existingLibrarySeriesNames: Array<string>;
 }

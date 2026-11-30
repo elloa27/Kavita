@@ -49,7 +49,8 @@ public class SeriesController(
     IExternalMetadataService externalMetadataService,
     IHostEnvironment environment,
     IImageFileService imageFileService,
-    IEpubMetadataWriter? epubMetadataWriter = null)
+    IEpubMetadataWriter? epubMetadataWriter = null,
+    IEpubMetadataSettingsService? epubMetadataSettingsService = null)
     : BaseApiController
 {
     private readonly IEasyCachingProvider _externalSeriesCacheProvider = cachingProviderFactory.GetCachingProvider(EasyCacheProfiles.KavitaPlusExternalSeries);
@@ -184,6 +185,10 @@ public class SeriesController(
         if (series == null)
             return BadRequest(await localizationService.TranslateAsync(UserId, "series-doesnt-exist"));
 
+        var epubWriteEnabled = series.Library is { Type: LibraryType.Book }
+                               && epubMetadataSettingsService != null
+                               && await epubMetadataSettingsService.IsWriteEnabledForLibraryAsync(series.LibraryId, ct);
+
         var renamed = false;
         var newName = updateSeries.Name?.Trim();
         if (!string.IsNullOrEmpty(newName) && newName != series.Name)
@@ -192,12 +197,21 @@ public class SeriesController(
             if (!await unitOfWork.SeriesRepository.IsSeriesNameUniqueInLibraryAsync(
                     series.LibraryId, series.Format, normalizedNewName, series.Id, ct))
             {
+                if (epubWriteEnabled && epubMetadataWriter != null)
+                {
+                    var mergedSeriesId = await epubMetadataWriter.MergeSeriesIntoExistingAsync(series.Id, newName, ct);
+                    if (mergedSeriesId.HasValue)
+                    {
+                        return Ok(await unitOfWork.SeriesRepository.GetSeriesDtoByIdAsync(mergedSeriesId.Value, UserId, ct));
+                    }
+                }
+
                 return BadRequest(await localizationService.TranslateAsync(UserId, "series-name-exists"));
             }
 
             // The current name may anchor merged folders on disk. Changing it would orphan those files and the scanner
             // would split them into a new series, so reject the edit.
-            if (await externalMetadataService.WouldNameChangeOrphanMergedFiles(series, newName, ct))
+            if (!epubWriteEnabled && await externalMetadataService.WouldNameChangeOrphanMergedFiles(series, newName, ct))
             {
                 return BadRequest(await localizationService.TranslateAsync(UserId, "series-name-orphans-files"));
             }

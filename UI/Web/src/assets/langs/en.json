@@ -3952,7 +3952,15 @@
         "last-read-label": "{{sort-field-pipe.read-progress}}",
         "range-hours": "{{value}} {{hourWord}}",
         "read-time-label": "Read Time",
-        "files-label": "Files"
+        "files-label": "Files",
+        "epub-series-name-label": "Series Name (EPUB)",
+        "epub-series-name-placeholder": "Select or enter series name (leave empty for standalone)",
+        "epub-series-name-tooltip": "Select an existing series or enter a new name to group books. Clear and save to split into a standalone book.",
+        "epub-volume-index-label": "Volume #",
+        "epub-volume-index-placeholder": "1",
+        "epub-volume-index-tooltip": "Volume number within the series (auto-assigned if left empty)",
+        "epub-write-disabled-hint": "Enable 'Write Metadata Directly to EPUB Files' in Library Settings → Advanced to group, merge, or split EPUB series.",
+        "epub-regroup-queued": "Saved EPUB series metadata and queued a library scan to regroup."
     },
 
     "edit-volume-modal": {

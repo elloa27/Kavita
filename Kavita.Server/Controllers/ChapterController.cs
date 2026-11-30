@@ -49,6 +49,28 @@ public class ChapterController(
     }
 
     /// <summary>
+    /// Returns current EPUB series/volume membership and existing series names in the library for Book chapter editing
+    /// </summary>
+    [HttpGet("epub-series-info")]
+    [Authorize(Policy = PolicyGroups.AdminPolicy)]
+    public async Task<ActionResult<ChapterEpubSeriesInfoDto>> GetEpubSeriesInfo([FromQuery] int chapterId)
+    {
+        var ct = HttpContext.RequestAborted;
+        if (epubMetadataWriter == null)
+        {
+            return Ok(new ChapterEpubSeriesInfoDto { WriteMetadataEnabled = false });
+        }
+
+        var info = await epubMetadataWriter.GetChapterEpubSeriesInfoAsync(chapterId, ct);
+        if (info == null)
+        {
+            return BadRequest(await localizationService.TranslateAsync(UserId, "chapter-doesnt-exist"));
+        }
+
+        return Ok(info);
+    }
+
+    /// <summary>
     /// Returns information to restore chapters in the Kobo Sync UI
     /// </summary>
     /// <param name="syncPointId"></param>
@@ -475,20 +497,38 @@ public class ChapterController(
 
         unitOfWork.ChapterRepository.Update(chapter);
 
-        if (!unitOfWork.HasChanges())
+        var hasDbChanges = unitOfWork.HasChanges();
+        var hasEpubSeriesFields = dto.EpubSeriesName != null || dto.EpubVolumeIndex != null;
+
+        if (!hasDbChanges && !hasEpubSeriesFields)
         {
             return Ok();
         }
 
-        if (seriesId.HasValue)
+        if (hasDbChanges)
         {
-            await eventHub.SendMessageAsync(MessageFactory.ChapterUpdated,
-                MessageFactory.ChapterUpdatedEvent(chapter.Id, seriesId.Value),
-                false, HttpContext.RequestAborted);
+            if (seriesId.HasValue)
+            {
+                await eventHub.SendMessageAsync(MessageFactory.ChapterUpdated,
+                    MessageFactory.ChapterUpdatedEvent(chapter.Id, seriesId.Value),
+                    false, HttpContext.RequestAborted);
+            }
+
+            await unitOfWork.CommitAsync(ct);
         }
 
-        await unitOfWork.CommitAsync(ct);
-        epubMetadataWriter?.EnqueueChapterMetadataWrite(chapter.Id);
+        if (epubMetadataWriter != null)
+        {
+            if (hasEpubSeriesFields)
+            {
+                await epubMetadataWriter.ApplyChapterMetadataAndRegroupIfNeededAsync(
+                    chapter.Id, dto.EpubSeriesName, dto.EpubVolumeIndex, ct);
+            }
+            else if (hasDbChanges)
+            {
+                epubMetadataWriter.EnqueueChapterMetadataWrite(chapter.Id);
+            }
+        }
 
         return Ok(await unitOfWork.ChapterRepository.GetChapterDtoAsync(chapter.Id, UserId, ct));
     }

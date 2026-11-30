@@ -97,6 +97,12 @@ public class ComicInfo
     /// Represents the sort order for the title
     /// </summary>
     public string TitleSort { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Epub only (kavita:standalone): prevents title/filename volume heuristics from auto-grouping a book split out as standalone.
+    /// </summary>
+    [System.Xml.Serialization.XmlIgnore]
+    public bool IsStandalone { get; set; }
     /// <summary>
     /// This comes from ComicInfo and is free form text. We use this to validate against a set of tags and mark a file as
     /// special.

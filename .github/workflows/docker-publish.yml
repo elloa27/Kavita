@@ -46,10 +46,10 @@ jobs:
           mkdir -p Kavita.Server/wwwroot
           cp -r UI/Web/dist/browser/* Kavita.Server/wwwroot/
 
-      - name: Restore & Run Epub Metadata Unit Tests
+      - name: Restore & Run Epub Metadata & Release Tracker Unit Tests
         run: |
           dotnet restore Kavita.sln
-          dotnet test Kavita.Services.Tests/Kavita.Services.Tests.csproj --no-restore -c Release --filter "FullyQualifiedName~EpubMetadata"
+          dotnet test Kavita.Services.Tests/Kavita.Services.Tests.csproj --no-restore -c Release --filter "FullyQualifiedName~EpubMetadata|FullyQualifiedName~ReleaseTracker|FullyQualifiedName~ExportScrubCatalogTests"
 
       - name: Publish Kavita Server (linux-x64) & Package Tarball
         run: |

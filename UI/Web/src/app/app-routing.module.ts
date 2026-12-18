@@ -53,6 +53,11 @@ export const routes: Routes = [
         loadChildren: () => import('./_routes/dashboard-routing.module').then(m => m.routes)
       },
       {
+        path: 'new-releases',
+        pathMatch: 'full',
+        loadComponent: () => import('./release-tracker/release-tracker-page.component').then(c => c.ReleaseTrackerPageComponent)
+      },
+      {
         path: 'person/:name',
         runGuardsAndResolvers: 'always',
         canActivate: [authGuard],

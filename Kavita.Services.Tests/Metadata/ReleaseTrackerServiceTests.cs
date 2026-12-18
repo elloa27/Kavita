@@ -1,0 +1,235 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Kavita.Database.Tests;
+using Kavita.Models;
+using Kavita.Models.Builders;
+using Kavita.Models.DTOs.Releases;
+using Kavita.Models.Entities.Enums;
+using Kavita.Services.Builders;
+using Kavita.Services.Metadata;
+using Microsoft.Extensions.Logging;
+using NSubstitute;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Kavita.Services.Tests.Metadata;
+
+public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : AbstractDbTest(testOutputHelper)
+{
+    [Fact]
+    public void CompareNlkDocsWithOwnedVolumes_ClassifiesOwnedMissingNewUpcomingSideStory_AndFiltersSetsAndUnrelated()
+    {
+        const string sampleNlkJson = """
+        {
+          "PAGE_NO": "1",
+          "TOTAL_COUNT": "9",
+          "docs": [
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 1", "VOL": "1", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260110", "EA_ISBN": "9791100000001" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 2권", "VOL": "2권", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260210", "EA_ISBN": "9791100000002" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 3", "VOL": "", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260310", "EA_ISBN": "9791100000003" },
+            { "TITLE": "1만 시간 무과금러가 해적으로 살아남는 법 4권", "VOL": "4", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260410", "EA_ISBN": "9791100000004" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 5권", "VOL": "5", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260510", "EA_ISBN": "9791100000005" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 6권 (완결)", "VOL": "6", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20261230", "EA_ISBN": "9791100000006" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 외전", "VOL": "외전", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260601", "EA_ISBN": "9791100000007" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 1~5권 세트", "VOL": "세트", "PUBLISHER": "리디", "AUTHOR": "작가A", "PUBLISH_PREDATE": "20260515", "SET_ISBN": "9791100000099" },
+            { "TITLE": "[eBook] 1만 시간 무과금러가 해적으로 살아남는 법 패러디 앤솔로지", "VOL": "1", "PUBLISHER": "타출판사", "AUTHOR": "작가B", "PUBLISH_PREDATE": "20260515", "EA_ISBN": "9791100000088" }
+          ]
+        }
+        """;
+
+        var (docs, total, err) = ReleaseTrackerService.ParseNlkApiJsonResponse(sampleNlkJson);
+        Assert.Null(err);
+        Assert.Equal(9, total);
+        Assert.Equal(9, docs.Count);
+
+        var owned = new ReleaseTrackerService.OwnedVolumeSnapshot(
+            Numbers: [1f, 2f, 4f],
+            SideStories: [],
+            HasUnnumberedSingleBook: false,
+            MaxNumber: 4f,
+            DisplayLabels: ["1권", "2권", "4권"]);
+
+        var todayKst = new DateTime(2026, 12, 18);
+        var (items, latestVol) = ReleaseTrackerService.CompareNlkDocsWithOwnedVolumes(
+            "1만 시간 무과금러가 해적으로 살아남는 법", docs, owned, todayKst);
+
+        Assert.Equal(6f, latestVol);
+        Assert.Equal(7, items.Count); // Vols 1..6 + 외전 (box set & unrelated anthology excluded!)
+
+        Assert.Equal("owned", items.Single(i => i.VolumeLabel == "1권").Status);
+        Assert.Equal("owned", items.Single(i => i.VolumeLabel == "2권").Status);
+        Assert.Equal("missing", items.Single(i => i.VolumeLabel == "3권").Status);
+        Assert.Equal("owned", items.Single(i => i.VolumeLabel == "4권").Status);
+        Assert.Equal("new", items.Single(i => i.VolumeLabel == "5권").Status);
+        Assert.Equal("upcoming", items.Single(i => i.VolumeLabel == "6권").Status);
+
+        var sideStory = items.Single(i => i.IsSideStory);
+        Assert.Equal("외전", sideStory.VolumeLabel);
+        Assert.Equal("new", sideStory.Status);
+        Assert.Contains("ridibooks.com/search?q=", sideStory.RidiSearchUrl);
+    }
+
+    [Fact]
+    public void ParseSyndicationXml_SupportsBothRss2AndAtomFeeds()
+    {
+        const string rssXml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>리디 신간 피드</title>
+            <item>
+              <title><![CDATA[[신간] 던전밥 14권 출간 & 이벤트]]></title>
+              <link>https://example.com/ridi/dungeon-14</link>
+              <pubDate>Fri, 18 Dec 2026 02:00:00 GMT</pubDate>
+              <description><![CDATA[<p>던전밥 완결권이 <b>리디</b>에 출간되었습니다.</p>]]></description>
+            </item>
+          </channel>
+        </rss>
+        """;
+
+        var rssItems = ReleaseTrackerService.ParseSyndicationXml(rssXml);
+        var rssSingle = Assert.Single(rssItems);
+        Assert.Equal("[신간] 던전밥 14권 출간 & 이벤트", rssSingle.Title);
+        Assert.Equal("https://example.com/ridi/dungeon-14", rssSingle.Link);
+        Assert.Equal("던전밥 완결권이 리디 에 출간되었습니다.", rssSingle.Summary);
+
+        const string atomXml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Atom 신작 알림</title>
+          <entry>
+            <title>오버로드 17권 예약판매</title>
+            <link rel="alternate" href="https://example.com/overlord-17"/>
+            <updated>2026-12-18T03:00:00Z</updated>
+            <summary>오버로드 신간 소식</summary>
+          </entry>
+        </feed>
+        """;
+
+        var atomItems = ReleaseTrackerService.ParseSyndicationXml(atomXml);
+        var atomSingle = Assert.Single(atomItems);
+        Assert.Equal("오버로드 17권 예약판매", atomSingle.Title);
+        Assert.Equal("https://example.com/overlord-17", atomSingle.Link);
+        Assert.Equal("오버로드 신간 소식", atomSingle.Summary);
+    }
+
+    [Fact]
+    public async Task EndToEnd_SettingsAndSeriesCheckAndRssMatching_WorksWithMockHttp()
+    {
+        var (unitOfWork, _, _) = await CreateDatabase();
+
+        var bookLib = new LibraryBuilder("소설", LibraryType.Book).Build();
+        var series = new SeriesBuilder("던전밥")
+            .WithVolume(new VolumeBuilder("1")
+                .WithChapter(new ChapterBuilder("1").Build())
+                .Build())
+            .WithVolume(new VolumeBuilder("2")
+                .WithChapter(new ChapterBuilder("1").Build())
+                .Build())
+            .Build();
+        bookLib.Series = [series];
+
+        var user = new AppUserBuilder("reader", "reader@kavita.com", Defaults.DefaultThemes[0])
+            .WithLibrary(bookLib)
+            .Build();
+
+        unitOfWork.LibraryRepository.Add(bookLib);
+        unitOfWork.UserRepository.Add(user);
+        await unitOfWork.CommitAsync();
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url.Contains("nl.go.kr/seoji/SearchApi.do", StringComparison.Ordinal))
+            {
+                const string payload = """
+                {
+                  "PAGE_NO": "1",
+                  "TOTAL_COUNT": "3",
+                  "docs": [
+                    { "TITLE": "[eBook] 던전밥 1권", "VOL": "1", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240101", "EA_ISBN": "9791111111111" },
+                    { "TITLE": "[eBook] 던전밥 2권", "VOL": "2", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240201", "EA_ISBN": "9791111111112" },
+                    { "TITLE": "[eBook] 던전밥 3권", "VOL": "3", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240301", "EA_ISBN": "9791111111113" }
+                  ]
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (url.Contains("feeds.example.com/new.xml", StringComparison.Ordinal))
+            {
+                const string rss = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0">
+                  <channel>
+                    <item>
+                      <title>[리디 이벤트] 던전밥 신간 프로모션</title>
+                      <link>https://feeds.example.com/item/1</link>
+                      <pubDate>Fri, 18 Dec 2026 01:00:00 GMT</pubDate>
+                    </item>
+                    <item>
+                      <title>다른 작품 소식</title>
+                      <link>https://feeds.example.com/item/2</link>
+                      <pubDate>Fri, 18 Dec 2026 01:00:00 GMT</pubDate>
+                    </item>
+                  </channel>
+                </rss>
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(rss, Encoding.UTF8, "application/rss+xml")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var httpFactory = Substitute.For<IHttpClientFactory>();
+        httpFactory.CreateClient(ReleaseTrackerService.HttpClientName).Returns(_ => new HttpClient(handler));
+
+        var service = new ReleaseTrackerService(unitOfWork, httpFactory, Substitute.For<ILogger<ReleaseTrackerService>>());
+
+        var savedSettings = await service.UpdateSettingsAsync(new UpdateReleaseTrackerSettingsDto
+        {
+            NlkApiKey = "TEST_CERT_KEY_123456",
+            KeepExistingApiKey = false,
+            IncludePaperBooks = false,
+            RssFeeds =
+            [
+                new ExternalRssFeedConfigDto { Id = "f1", Name = "리디 이벤트", Url = "https://feeds.example.com/new.xml", Enabled = true }
+            ]
+        });
+
+        Assert.True(savedSettings.HasNlkApiKey);
+        Assert.Equal("TEST...3456", savedSettings.MaskedNlkApiKey);
+        Assert.Single(savedSettings.RssFeeds);
+
+        var check = await service.CheckSeriesReleasesAsync(series.Id, user.Id, forceRefresh: true);
+        Assert.NotNull(check);
+        Assert.Equal(1, check!.NewCount);
+        Assert.Equal(0, check.MissingCount);
+        Assert.Single(check.Items, i => i.VolumeLabel == "3권" && i.Status == "new");
+        Assert.Single(check.MatchedRssItems);
+        Assert.Equal("던전밥", check.MatchedRssItems[0].MatchedSeriesName);
+
+        var matchedRssOnly = await service.GetRssFeedItemsAsync(user.Id, onlyMatched: true, forceRefresh: false);
+        Assert.Single(matchedRssOnly.Items);
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(responder(request));
+        }
+    }
+}

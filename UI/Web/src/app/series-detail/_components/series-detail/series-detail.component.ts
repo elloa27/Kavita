@@ -138,6 +138,7 @@ import {
 } from "../../../statistics/_components/_modals/generic-list-modal/generic-list-modal.component";
 import {ColorscapeService} from "../../../_services/colorscape.service";
 import {ColorScapeKind} from "../../../_models/theme/colorscape";
+import {SeriesReleaseTabComponent} from "../../../release-tracker/series-release-tab.component";
 
 interface StoryLineItem {
   chapter?: ChapterCardEntity;
@@ -159,7 +160,7 @@ const READING_HISTORY_PAGE_SIZE = 10;
     TranslocoDirective, NgTemplateOutlet, NextExpectedCardComponent,
     NgClass, DetailsTabComponent, DefaultValuePipe, ExternalRatingComponent, ReadMoreComponent, RouterLink, BadgeExpanderComponent,
     PublicationStatusPipe, MetadataDetailRowComponent, DownloadButtonComponent, RelatedTabComponent, CoverImageComponent, ReviewsComponent,
-    AnnotationsTabComponent, ReadingProgressStatusPipePipe, ReadingProgressIconPipePipe, EntityCardComponent, TabTitlePipe, ReadingHistoryViewerComponent]
+    AnnotationsTabComponent, ReadingProgressStatusPipePipe, ReadingProgressIconPipePipe, EntityCardComponent, TabTitlePipe, ReadingHistoryViewerComponent, SeriesReleaseTabComponent]
 })
 class SeriesDetailComponent implements OnInit, AfterViewInit {
 

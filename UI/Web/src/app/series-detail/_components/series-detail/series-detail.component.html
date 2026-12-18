@@ -321,6 +321,17 @@
             </li>
           }
 
+          <li [ngbNavItem]="Tabs.NewReleases" id="new-releases-tab">
+            <a ngbNavLink>
+              <i class="fa fa-bell me-1" aria-hidden="true"></i>{{Tabs.NewReleases | tabTitle}}
+            </a>
+            <ng-template ngbNavContent>
+              @defer (when activeTabId === Tabs.NewReleases; prefetch on idle) {
+                <app-series-release-tab [seriesId]="seriesValue.id" />
+              }
+            </ng-template>
+          </li>
+
           @if (annotations().length > 0) {
             <li [ngbNavItem]="Tabs.Annotations">
               <a ngbNavLink>

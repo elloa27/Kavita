@@ -17,6 +17,8 @@
           </ng-container>
         </app-side-nav-item>
 
+        <app-side-nav-item cdkDrag cdkDragDisabled icon="fa-bell" [title]="t('new-releases')" link="/new-releases/" />
+
         @if (navStreams$ | async; as streams) {
           @if (showAll) {
             <app-side-nav-item cdkDrag cdkDragDisabled icon="fa fa-chevron-left"

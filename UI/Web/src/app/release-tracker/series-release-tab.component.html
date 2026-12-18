@@ -1,0 +1,162 @@
+<ng-container *transloco="let t; prefix: 'release-tracker'">
+  <div class="py-2">
+    @if (loading()) {
+      <div class="text-center py-4 text-muted">
+        <div class="spinner-border spinner-border-sm me-2" role="status"></div>
+        <span>{{t('checking-series')}}</span>
+      </div>
+    } @else if (data(); as d) {
+      <!-- Summary Header -->
+      <div class="release-card p-3 mb-3">
+        <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
+          <div>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <span class="fw-semibold">{{t('search-keyword-label')}}:</span>
+              <code>{{d.searchQuery}}</code>
+              @if (d.customQueryOverride) {
+                <span class="badge text-bg-secondary">{{t('custom-query-badge')}}</span>
+              }
+              @if (accountService.hasAdminRole()) {
+                <button type="button" class="btn btn-sm btn-link p-0 text-decoration-none" (click)="toggleEditQuery()">
+                  <i class="fa fa-pen me-1" aria-hidden="true"></i>{{t('edit-query-btn')}}
+                </button>
+              }
+            </div>
+
+            <div class="small text-muted mt-1 d-flex flex-wrap gap-2 align-items-center">
+              <span>{{t('owned-max-label', {max: d.maxOwnedVolume || 0, latest: d.latestPublishedVolume || 0})}}</span>
+              @if (d.newCount > 0) {
+                <span class="badge text-bg-success">{{t('badge-new-count', {count: d.newCount})}}</span>
+              }
+              @if (d.upcomingCount > 0) {
+                <span class="badge text-bg-info">{{t('badge-upcoming-count', {count: d.upcomingCount})}}</span>
+              }
+              @if (d.missingCount > 0) {
+                <span class="badge text-bg-warning">{{t('badge-missing-count', {count: d.missingCount})}}</span>
+              }
+            </div>
+          </div>
+
+          <div class="d-flex flex-wrap gap-2">
+            @if (d.items.length > 0) {
+              <button type="button" class="btn btn-sm btn-outline-secondary" (click)="toggleShowOwned()">
+                {{showOwned() ? t('hide-owned-btn') : t('show-all-vols-btn', {count: d.items.length})}}
+              </button>
+            }
+            <button type="button" class="btn btn-sm btn-outline-secondary" (click)="fetchSeriesReleases(d.seriesId, true)">
+              <i class="fa fa-sync-alt me-1" aria-hidden="true"></i>{{t('refresh-btn')}}
+            </button>
+            <a [href]="d.seriesRidiSearchUrl" target="_blank" rel="noopener noreferrer"
+               class="btn btn-sm btn-primary ridi-btn">
+              <i class="fa fa-external-link-alt me-1" aria-hidden="true"></i>{{t('open-ridi-series')}}
+            </a>
+          </div>
+        </div>
+
+        @if (editingQuery()) {
+          <div class="mt-3 pt-2 border-top row g-2 align-items-center">
+            <div class="col-12 col-md-7">
+              <input type="text" class="form-control form-control-sm"
+                     [(ngModel)]="queryOverrideInput"
+                     [placeholder]="t('query-override-placeholder')">
+            </div>
+            <div class="col-12 col-md-5 d-flex gap-2">
+              <button type="button" class="btn btn-sm btn-primary" (click)="saveQueryOverride()">{{t('apply-query-btn')}}</button>
+              @if (d.customQueryOverride) {
+                <button type="button" class="btn btn-sm btn-outline-secondary" (click)="resetQueryOverride()">{{t('reset-query-btn')}}</button>
+              }
+            </div>
+          </div>
+        }
+      </div>
+
+      @if (!d.hasNlkApiKey) {
+        <div class="release-card p-3 mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+          <div>
+            <div class="fw-semibold">{{t('setup-needed-title')}}</div>
+            <div class="small text-muted">{{t('setup-needed-desc')}}</div>
+          </div>
+          <a [routerLink]="['/new-releases']" [queryParams]="{tab: 'settings'}" class="btn btn-sm btn-primary">
+            {{t('go-to-settings-btn')}}
+          </a>
+        </div>
+      } @else {
+        @if (d.errorMessage) {
+          <div class="alert alert-warning py-2 small">{{d.errorMessage}}</div>
+        }
+
+        @let items = visibleItems();
+        @if (items.length === 0) {
+          <div class="release-card p-4 text-center text-muted mb-3">
+            @if (d.items.length > 0) {
+              {{t('all-volumes-owned', {count: d.items.length})}}
+            } @else {
+              {{t('no-nlk-records')}}
+            }
+          </div>
+        } @else {
+          <div class="release-card p-3 mb-3">
+            @for (v of items; track v.volumeLabel + v.isbn) {
+              <div class="volume-row py-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                  @switch (v.status) {
+                    @case ('new') {
+                      <span class="badge text-bg-success">{{t('status-new')}}</span>
+                    }
+                    @case ('upcoming') {
+                      <span class="badge text-bg-info">{{t('status-upcoming')}}</span>
+                    }
+                    @case ('missing') {
+                      <span class="badge text-bg-warning">{{t('status-missing')}}</span>
+                    }
+                    @default {
+                      <span class="badge text-bg-secondary">{{t('status-owned')}}</span>
+                    }
+                  }
+                  <strong>{{v.volumeLabel}}</strong>
+                  <span class="small">{{v.title}}</span>
+                  @if (v.publishDate) {
+                    <span class="small text-muted">· {{v.publishDate}}</span>
+                  }
+                  @if (v.publisher) {
+                    <span class="small text-muted">· {{v.publisher}}</span>
+                  }
+                  @if (v.isbn) {
+                    <span class="small text-muted">· ISBN {{v.isbn}}</span>
+                  }
+                </div>
+
+                @if (!v.isOwned) {
+                  <a [href]="v.ridiSearchUrl" target="_blank" rel="noopener noreferrer"
+                     class="btn btn-sm btn-outline-primary ridi-btn">
+                    {{t('search-on-ridi')}}
+                  </a>
+                }
+              </div>
+            }
+          </div>
+        }
+      }
+
+      @if (d.matchedRssItems.length > 0) {
+        <div class="release-card p-3">
+          <h6 class="mb-2">{{t('matched-rss-section-title')}}</h6>
+          @for (rss of d.matchedRssItems; track rss.link + rss.title) {
+            <div class="volume-row py-2 d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+              <div>
+                <span class="badge text-bg-primary me-2">{{rss.feedName}}</span>
+                <a [href]="rss.link" target="_blank" rel="noopener noreferrer" class="fw-semibold text-decoration-none">{{rss.title}}</a>
+                @if (rss.publishedAt) {
+                  <span class="text-muted ms-2">{{rss.publishedAt}}</span>
+                }
+              </div>
+              <a [href]="rss.ridiSearchUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary ridi-btn">
+                {{t('search-on-ridi')}}
+              </a>
+            </div>
+          }
+        </div>
+      }
+    }
+  </div>
+</ng-container>

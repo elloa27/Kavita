@@ -245,6 +245,8 @@ public static class ReviewedTextFields
         "ServerSettingKey.EnableKepubify",
         "ServerSettingKey.EpubMetadataWriteLibraryIds",
         "ServerSettingKey.EpubMetadataBackupLibraryIds",
+        "ServerSettingKey.NlkIncludePaperBooks",
+        "ServerSettingKey.SeriesReleaseQueryOverrides",
         "SiteTheme.Author",
         "SiteTheme.CompatibleVersion",
         "SiteTheme.Description",

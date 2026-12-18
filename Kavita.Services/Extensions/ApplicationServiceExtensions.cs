@@ -85,6 +85,15 @@ public static class ApplicationServiceExtensions
         services.AddScoped<IMetadataService, MetadataService>();
         services.AddScoped<IEpubMetadataSettingsService, EpubMetadataSettingsService>();
         services.AddScoped<IEpubMetadataWriter, EpubMetadataWriter>();
+        services.AddScoped<IReleaseTrackerService, ReleaseTrackerService>();
+        services.AddHttpClient(ReleaseTrackerService.HttpClientName, client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(15);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("Kavita-ReleaseTracker/1.0");
+        }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.All,
+        });
         services.AddScoped<IWordCountAnalyzerService, WordCountAnalyzerService>();
         services.AddScoped<IFolderWatchService, FolderWatchService>();
         services.AddSingleton<IMountDetectorService, MountDetectorService>();

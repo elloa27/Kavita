@@ -217,6 +217,10 @@ public static class Seed
                 new() {Key = ServerSettingKey.EnableKepubify, Value = "true"},
                 new() {Key = ServerSettingKey.EpubMetadataWriteLibraryIds, Value = "[]"},
                 new() {Key = ServerSettingKey.EpubMetadataBackupLibraryIds, Value = "[]"},
+                new() {Key = ServerSettingKey.NlkApiKey, Value = string.Empty},
+                new() {Key = ServerSettingKey.NlkIncludePaperBooks, Value = "false"},
+                new() {Key = ServerSettingKey.ExternalReleaseRssFeeds, Value = "[]"},
+                new() {Key = ServerSettingKey.SeriesReleaseQueryOverrides, Value = "{}"},
             }.ToArray()
         ];
         Defaults.DefaultSettings = defaultSettings;

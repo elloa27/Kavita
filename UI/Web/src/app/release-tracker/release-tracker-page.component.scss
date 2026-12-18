@@ -1,0 +1,17 @@
+.release-card {
+  background-color: var(--card-bg-color, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--hr-color, rgba(255, 255, 255, 0.12));
+  border-radius: 0.5rem;
+}
+
+.volume-row {
+  border-top: 1px solid var(--hr-color, rgba(255, 255, 255, 0.08));
+}
+
+.volume-row:first-child {
+  border-top: none;
+}
+
+.ridi-btn {
+  white-space: nowrap;
+}

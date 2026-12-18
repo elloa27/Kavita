@@ -1,0 +1,422 @@
+<div class="main-container container-fluid pb-5">
+  <ng-container *transloco="let t; prefix: 'release-tracker'">
+    <app-side-nav-companion-bar>
+      <h4 title>
+        <i class="fa fa-bell me-2" aria-hidden="true"></i>{{t('page-title')}}
+      </h4>
+    </app-side-nav-companion-bar>
+
+    <ul ngbNav #nav="ngbNav" [(activeId)]="activeTab" class="nav nav-tabs mt-2 mb-3">
+      <li [ngbNavItem]="'isbn'">
+        <a ngbNavLink>
+          {{t('tab-isbn')}}
+          @if (scanResult(); as sr) {
+            @if (sr.seriesWithUpdatesCount > 0) {
+              <span class="badge rounded-pill text-bg-success ms-1">{{sr.seriesWithUpdatesCount}}</span>
+            }
+          }
+        </a>
+        <ng-template ngbNavContent>
+          @if (settings(); as cfg) {
+            @if (!cfg.hasNlkApiKey) {
+              <div class="release-card p-4 mb-3">
+                <h5 class="mb-2">{{t('setup-needed-title')}}</h5>
+                <p class="text-muted mb-3">{{t('setup-needed-desc')}}</p>
+                @if (accountService.hasAdminRole()) {
+                  <button type="button" class="btn btn-primary" (click)="switchToSettingsTab()">
+                    <i class="fa fa-cog me-1" aria-hidden="true"></i>{{t('go-to-settings-btn')}}
+                  </button>
+                }
+              </div>
+            } @else {
+              <!-- Filter & Scan Bar -->
+              <div class="release-card p-3 mb-3">
+                <div class="row g-2 align-items-center">
+                  <div class="col-12 col-md-3">
+                    <select class="form-select form-select-sm" [(ngModel)]="selectedLibraryId" (ngModelChange)="runLibraryScan(false)">
+                      <option [ngValue]="0">{{t('all-libraries')}}</option>
+                      @for (lib of libraries(); track lib.id) {
+                        <option [ngValue]="lib.id">{{lib.name}}</option>
+                      }
+                    </select>
+                  </div>
+
+                  <div class="col-12 col-md-3">
+                    <input type="text" class="form-control form-control-sm"
+                           [placeholder]="t('filter-series-placeholder')"
+                           [(ngModel)]="seriesFilterText"
+                           (ngModelChange)="onFilterControlChanged()">
+                  </div>
+
+                  <div class="col-12 col-md-3">
+                    <div class="form-check form-switch mb-0">
+                      <input class="form-check-input" type="checkbox" id="onlyUpdatesSwitch"
+                             [(ngModel)]="onlyWithUpdates"
+                             (ngModelChange)="onFilterControlChanged()">
+                      <label class="form-check-label small" for="onlyUpdatesSwitch">{{t('only-with-updates')}}</label>
+                    </div>
+                  </div>
+
+                  <div class="col-12 col-md-3 d-flex gap-2 justify-content-md-end">
+                    <button type="button" class="btn btn-sm btn-primary" [disabled]="isScanning()" (click)="runLibraryScan(false)">
+                      @if (isScanning()) {
+                        <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>
+                      } @else {
+                        <i class="fa fa-search me-1" aria-hidden="true"></i>
+                      }
+                      {{t('scan-btn')}}
+                    </button>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" [disabled]="isScanning()" (click)="runLibraryScan(true)">
+                      <i class="fa fa-sync-alt" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                </div>
+
+                @if (scanResult(); as sr) {
+                  <div class="mt-2 small text-muted d-flex flex-wrap gap-3">
+                    <span>{{t('scanned-summary', {total: sr.scannedSeriesCount, updates: sr.seriesWithUpdatesCount})}}</span>
+                  </div>
+                }
+              </div>
+
+              @if (isScanning()) {
+                <div class="text-center py-5 text-muted">
+                  <div class="spinner-border mb-2" role="status"></div>
+                  <div>{{t('scanning-in-progress')}}</div>
+                </div>
+              } @else if (scanResult(); as sr) {
+                @if (sr.errorMessage) {
+                  <div class="alert alert-warning">{{sr.errorMessage}}</div>
+                }
+
+                @let list = filteredSeriesResults();
+                @if (list.length === 0) {
+                  <div class="release-card p-4 text-center text-muted">
+                    {{t('no-updates-found')}}
+                  </div>
+                } @else {
+                  <div class="d-flex flex-column gap-3">
+                    @for (s of list; track s.seriesId) {
+                      <div class="release-card p-3">
+                        <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+                          <div>
+                            <div class="d-flex flex-wrap align-items-center gap-2">
+                              <a [routerLink]="['/library', s.libraryId, 'series', s.seriesId]" class="fw-bold fs-6 text-decoration-none">
+                                {{s.seriesName}}
+                              </a>
+                              @if (s.libraryName) {
+                                <span class="badge text-bg-secondary">{{s.libraryName}}</span>
+                              }
+                            </div>
+                            <div class="small text-muted mt-1 d-flex flex-wrap gap-2 align-items-center">
+                              <span>{{t('owned-max-label', {max: s.maxOwnedVolume || 0, latest: s.latestPublishedVolume || 0})}}</span>
+                              @if (s.newCount > 0) {
+                                <span class="badge text-bg-success">{{t('badge-new-count', {count: s.newCount})}}</span>
+                              }
+                              @if (s.upcomingCount > 0) {
+                                <span class="badge text-bg-info">{{t('badge-upcoming-count', {count: s.upcomingCount})}}</span>
+                              }
+                              @if (s.missingCount > 0) {
+                                <span class="badge text-bg-warning">{{t('badge-missing-count', {count: s.missingCount})}}</span>
+                              }
+                              @if (s.matchedRssItems.length > 0) {
+                                <span class="badge text-bg-primary">{{t('badge-rss-count', {count: s.matchedRssItems.length})}}</span>
+                              }
+                            </div>
+                          </div>
+
+                          <div class="d-flex gap-2 align-items-center">
+                            @if (s.items.length > 0) {
+                              <button type="button" class="btn btn-sm btn-outline-secondary" (click)="toggleShowOwned(s.seriesId)">
+                                {{showOwnedSeriesIds().has(s.seriesId) ? t('hide-owned-btn') : t('show-all-vols-btn', {count: s.items.length})}}
+                              </button>
+                            }
+                            <a [href]="s.seriesRidiSearchUrl" target="_blank" rel="noopener noreferrer"
+                               class="btn btn-sm btn-outline-primary ridi-btn">
+                              <i class="fa fa-external-link-alt me-1" aria-hidden="true"></i>{{t('open-ridi-series')}}
+                            </a>
+                          </div>
+                        </div>
+
+                        @let vols = visibleVolumesForSeries(s);
+                        @if (vols.length > 0) {
+                          <div class="mt-2">
+                            @for (v of vols; track v.volumeLabel + v.isbn) {
+                              <div class="volume-row py-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                                <div class="d-flex flex-wrap align-items-center gap-2">
+                                  @switch (v.status) {
+                                    @case ('new') {
+                                      <span class="badge text-bg-success">{{t('status-new')}}</span>
+                                    }
+                                    @case ('upcoming') {
+                                      <span class="badge text-bg-info">{{t('status-upcoming')}}</span>
+                                    }
+                                    @case ('missing') {
+                                      <span class="badge text-bg-warning">{{t('status-missing')}}</span>
+                                    }
+                                    @default {
+                                      <span class="badge text-bg-secondary">{{t('status-owned')}}</span>
+                                    }
+                                  }
+                                  <strong>{{v.volumeLabel}}</strong>
+                                  <span class="small">{{v.title}}</span>
+                                  @if (v.publishDate) {
+                                    <span class="small text-muted">· {{v.publishDate}}</span>
+                                  }
+                                  @if (v.publisher) {
+                                    <span class="small text-muted">· {{v.publisher}}</span>
+                                  }
+                                </div>
+
+                                @if (!v.isOwned) {
+                                  <a [href]="v.ridiSearchUrl" target="_blank" rel="noopener noreferrer"
+                                     class="btn btn-sm btn-outline-primary ridi-btn">
+                                    {{t('search-on-ridi')}}
+                                  </a>
+                                }
+                              </div>
+                            }
+                          </div>
+                        }
+
+                        @if (s.matchedRssItems.length > 0) {
+                          <div class="mt-2 pt-2 border-top">
+                            @for (rss of s.matchedRssItems; track rss.link + rss.title) {
+                              <div class="py-1 d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+                                <div>
+                                  <span class="badge text-bg-primary me-1">RSS · {{rss.feedName}}</span>
+                                  <a [href]="rss.link" target="_blank" rel="noopener noreferrer" class="text-decoration-none">{{rss.title}}</a>
+                                  @if (rss.publishedAt) {
+                                    <span class="text-muted ms-2">{{rss.publishedAt}}</span>
+                                  }
+                                </div>
+                                <a [href]="rss.ridiSearchUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary ridi-btn">
+                                  {{t('search-on-ridi')}}
+                                </a>
+                              </div>
+                            }
+                          </div>
+                        }
+                      </div>
+                    }
+                  </div>
+                }
+              }
+            }
+          }
+        </ng-template>
+      </li>
+
+      <!-- Tab 2: External RSS Feeds -->
+      <li [ngbNavItem]="'rss'">
+        <a ngbNavLink (click)="rssResult() === null && loadRssItems(false)">
+          {{t('tab-rss')}}
+          @if (rssResult(); as rr) {
+            @if (rr.matchedItemsCount > 0) {
+              <span class="badge rounded-pill text-bg-primary ms-1">{{rr.matchedItemsCount}}</span>
+            }
+          }
+        </a>
+        <ng-template ngbNavContent>
+          @if (settings(); as cfg) {
+            @if (cfg.rssFeeds.length === 0) {
+              <div class="release-card p-4 mb-3">
+                <h5 class="mb-2">{{t('rss-empty-title')}}</h5>
+                <p class="text-muted mb-3">{{t('rss-empty-desc')}}</p>
+                @if (accountService.hasAdminRole()) {
+                  <button type="button" class="btn btn-primary" (click)="switchToSettingsTab()">
+                    <i class="fa fa-plus me-1" aria-hidden="true"></i>{{t('add-rss-in-settings-btn')}}
+                  </button>
+                }
+              </div>
+            } @else {
+              <div class="release-card p-3 mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div class="form-check form-switch mb-0">
+                  <input class="form-check-input" type="checkbox" id="rssOnlyMatchedSwitch"
+                         [(ngModel)]="rssOnlyMatched"
+                         (ngModelChange)="loadRssItems(false)">
+                  <label class="form-check-label small" for="rssOnlyMatchedSwitch">{{t('rss-only-matched')}}</label>
+                </div>
+
+                <button type="button" class="btn btn-sm btn-outline-primary" [disabled]="isLoadingRss()" (click)="loadRssItems(true)">
+                  @if (isLoadingRss()) {
+                    <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                  } @else {
+                    <i class="fa fa-sync-alt me-1" aria-hidden="true"></i>
+                  }
+                  {{t('refresh-rss-btn')}}
+                </button>
+              </div>
+
+              @if (rssResult(); as rr) {
+                @for (err of rr.errors; track err) {
+                  <div class="alert alert-warning py-2 small">{{err}}</div>
+                }
+
+                @if (rr.items.length === 0) {
+                  <div class="release-card p-4 text-center text-muted">
+                    {{t('rss-no-items')}}
+                  </div>
+                } @else {
+                  <div class="d-flex flex-column gap-2">
+                    @for (item of rr.items; track item.link + item.title) {
+                      <div class="release-card p-3">
+                        <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
+                          <div>
+                            <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                              <span class="badge text-bg-secondary">{{item.feedName}}</span>
+                              @if (item.matchedSeriesId && item.matchedLibraryId) {
+                                <a [routerLink]="['/library', item.matchedLibraryId, 'series', item.matchedSeriesId]"
+                                   class="badge text-bg-success text-decoration-none">
+                                  <i class="fa fa-book me-1" aria-hidden="true"></i>{{item.matchedSeriesName}}
+                                </a>
+                              }
+                              @if (item.publishedAt) {
+                                <span class="small text-muted">{{item.publishedAt}}</span>
+                              }
+                            </div>
+                            <a [href]="item.link" target="_blank" rel="noopener noreferrer" class="fw-semibold text-decoration-none">
+                              {{item.title}}
+                            </a>
+                            @if (item.summary) {
+                              <p class="small text-muted mb-0 mt-1">{{item.summary}}</p>
+                            }
+                          </div>
+
+                          <div class="d-flex gap-2">
+                            @if (item.link) {
+                              <a [href]="item.link" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary ridi-btn">
+                                {{t('open-source-link')}}
+                              </a>
+                            }
+                            <a [href]="item.ridiSearchUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary ridi-btn">
+                              {{t('search-on-ridi')}}
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    }
+                  </div>
+                }
+              }
+            }
+          }
+        </ng-template>
+      </li>
+
+      <!-- Tab 3: Settings (Admin Only) -->
+      @if (accountService.hasAdminRole()) {
+        <li [ngbNavItem]="'settings'">
+          <a ngbNavLink>
+            <i class="fa fa-cog me-1" aria-hidden="true"></i>{{t('tab-settings')}}
+          </a>
+          <ng-template ngbNavContent>
+            @if (settings(); as cfg) {
+              <!-- NLK API Key Section -->
+              <div class="release-card p-4 mb-4">
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                  <h5 class="mb-0">{{t('nlk-settings-title')}}</h5>
+                  @if (cfg.hasNlkApiKey && !clearSavedKey) {
+                    <span class="badge text-bg-success">{{t('key-registered', {masked: cfg.maskedNlkApiKey})}}</span>
+                  } @else {
+                    <span class="badge text-bg-secondary">{{t('key-not-registered')}}</span>
+                  }
+                </div>
+                <p class="small text-muted mb-2">{{t('nlk-settings-desc')}}</p>
+                <div class="small mb-3">
+                  <a href="https://www.nl.go.kr/NL/contents/N31101030500.do" target="_blank" rel="noopener noreferrer">
+                    <i class="fa fa-external-link-alt me-1" aria-hidden="true"></i>{{t('nlk-apply-link')}}
+                  </a>
+                </div>
+
+                <div class="row g-2 align-items-center mb-3">
+                  <div class="col-12 col-md-8">
+                    <input type="password" class="form-control"
+                           [(ngModel)]="apiKeyInput"
+                           [placeholder]="cfg.hasNlkApiKey && !clearSavedKey ? t('nlk-key-keep-placeholder', {masked: cfg.maskedNlkApiKey}) : t('nlk-key-placeholder')">
+                  </div>
+                  <div class="col-12 col-md-4 d-flex gap-2">
+                    <button type="button" class="btn btn-outline-primary" [disabled]="isTestingKey()" (click)="testApiKey()">
+                      @if (isTestingKey()) {
+                        <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                      }
+                      {{t('test-key-btn')}}
+                    </button>
+                    @if (cfg.hasNlkApiKey && !clearSavedKey) {
+                      <button type="button" class="btn btn-outline-danger" (click)="markClearApiKey()">
+                        {{t('clear-key-btn')}}
+                      </button>
+                    }
+                  </div>
+                </div>
+
+                @if (keyTestResult(); as tr) {
+                  <div class="alert py-2 small" [class.alert-success]="tr.success" [class.alert-danger]="!tr.success">
+                    {{tr.message}}
+                  </div>
+                }
+
+                <div class="form-check form-switch">
+                  <input class="form-check-input" type="checkbox" id="includePaperSwitch" [(ngModel)]="includePaperBooksInput">
+                  <label class="form-check-label small" for="includePaperSwitch">{{t('include-paper-books-label')}}</label>
+                </div>
+              </div>
+
+              <!-- External RSS Feeds Section -->
+              <div class="release-card p-4 mb-4">
+                <h5 class="mb-2">{{t('rss-settings-title')}}</h5>
+                <p class="small text-muted mb-3">{{t('rss-settings-desc')}}</p>
+
+                @if (editableFeeds().length > 0) {
+                  <div class="d-flex flex-column gap-2 mb-3">
+                    @for (feed of editableFeeds(); track feed.id) {
+                      <div class="border rounded p-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                        <div class="form-check form-switch mb-0">
+                          <input class="form-check-input" type="checkbox" [(ngModel)]="feed.enabled" [id]="'feed_' + feed.id">
+                          <label class="form-check-label fw-semibold" [for]="'feed_' + feed.id">{{feed.name}}</label>
+                          <div class="small text-muted text-break">{{feed.url}}</div>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline-danger" (click)="removeRssFeed(feed.id)">
+                          <i class="fa fa-trash" aria-hidden="true"></i>
+                        </button>
+                      </div>
+                    }
+                  </div>
+                }
+
+                <div class="row g-2 align-items-center">
+                  <div class="col-12 col-md-3">
+                    <input type="text" class="form-control form-control-sm"
+                           [(ngModel)]="newFeedName"
+                           [placeholder]="t('rss-name-placeholder')">
+                  </div>
+                  <div class="col-12 col-md-7">
+                    <input type="url" class="form-control form-control-sm"
+                           [(ngModel)]="newFeedUrl"
+                           placeholder="https://...">
+                  </div>
+                  <div class="col-12 col-md-2">
+                    <button type="button" class="btn btn-sm btn-outline-primary w-100" (click)="addRssFeed()">
+                      <i class="fa fa-plus me-1" aria-hidden="true"></i>{{t('add-feed-btn')}}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="d-flex justify-content-end">
+                <button type="button" class="btn btn-primary" [disabled]="isSavingSettings()" (click)="saveSettings()">
+                  @if (isSavingSettings()) {
+                    <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                  }
+                  {{t('save-settings-btn')}}
+                </button>
+              </div>
+            }
+          </ng-template>
+        </li>
+      }
+    </ul>
+
+    <div [ngbNavOutlet]="nav"></div>
+  </ng-container>
+</div>

@@ -234,4 +234,26 @@ public enum ServerSettingKey
     /// </summary>
     [Description("EpubMetadataBackupLibraryIds")]
     EpubMetadataBackupLibraryIds = 1001,
+    /// <summary>
+    /// National Library of Korea (seoji.nl.go.kr) ISBN Open API cert_key for missing/new eBook release tracking
+    /// </summary>
+    [Description("NlkApiKey")]
+    [ExportScrub(ExportScrubKind.Random)]
+    NlkApiKey = 1002,
+    /// <summary>
+    /// Whether NLK ISBN release tracking should also include paper books instead of eBooks only (ebook_yn=Y)
+    /// </summary>
+    [Description("NlkIncludePaperBooks")]
+    NlkIncludePaperBooks = 1003,
+    /// <summary>
+    /// JSON array of subscribed external RSS/Atom feed configs for new release and event matching
+    /// </summary>
+    [Description("ExternalReleaseRssFeeds")]
+    [ExportScrub(ExportScrubKind.FreeText)]
+    ExternalReleaseRssFeeds = 1004,
+    /// <summary>
+    /// JSON map of seriesId to custom search keyword override for NLK release lookup
+    /// </summary>
+    [Description("SeriesReleaseQueryOverrides")]
+    SeriesReleaseQueryOverrides = 1005,
 }

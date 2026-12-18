@@ -55,5 +55,6 @@ export enum Tabs {
   Failed = 'failed-tab',
   MyChanges = 'my-changes-tab',
   ScrobbleHolds = 'scrobble-holds-tab',
+  NewReleases = 'new-releases-tab',
 
 }

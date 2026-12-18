@@ -79,7 +79,7 @@ public class WordCountAnalyzerService(
                         var pageCounter = 1;
                         try
                         {
-                            using var book = await EpubReader.OpenBookAsync(filePath, BookService.LenientBookReaderOptions);
+                            using var book = await EpubEncodingHelper.OpenBookSmartAsync(filePath);
 
                             var totalPages = book.Content.Html.Local;
                             foreach (var bookPage in totalPages)
@@ -160,7 +160,7 @@ public class WordCountAnalyzerService(
         try
         {
             var doc = new HtmlDocument();
-            doc.LoadHtml(await bookFile.ReadContentAsync());
+            doc.LoadHtml(await EpubEncodingHelper.ReadTextContentSmartAsync(bookFile));
 
             var textNodes = doc.DocumentNode.SelectNodes("//body//text()[not(parent::script)]");
             var characterCount =  textNodes?.Sum(node => node.InnerText.Count(char.IsLetter)) ?? 0;

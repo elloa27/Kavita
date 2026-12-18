@@ -1208,6 +1208,196 @@ public class EpubMetadataWriterTests(ITestOutputHelper testOutputHelper) : Abstr
         }
     }
 
+    [Fact]
+    public async Task NonStandardCp949ZipEntries_TextHtmlSpine_CountsPages_ExtractsCover_CountsWords_AndHealsZeroPageChapters()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "QuirkLib");
+            var seriesFolder = Path.Join(libraryRoot, "InstantCheat");
+            Directory.CreateDirectory(seriesFolder);
+
+            var epubPath = Path.Join(seriesFolder, "즉사 치트 01.epub");
+            var cp949 = Encoding.GetEncoding(949);
+
+            // Create a Windows-style CP949 ZIP entry archive with:
+            // - Korean CP949 ZIP entry filenames ("OEBPS/본문1.html", "OEBPS/표지.jpg")
+            // - CP949 content.opf with duplicate manifest IDs, bare '&', and text/html spine item
+            // - Broken NCX pointing to a missing file
+            using (var zipFs = new FileStream(epubPath, FileMode.Create, FileAccess.Write))
+            using (var zip = new ZipArchive(zipFs, ZipArchiveMode.Create, leaveOpen: false, entryNameEncoding: cp949))
+            {
+                var mime = zip.CreateEntry("mimetype", CompressionLevel.NoCompression);
+                using (var ms = mime.Open())
+                {
+                    ms.Write(Encoding.ASCII.GetBytes("application/epub+zip"));
+                }
+
+                WriteTextEntry(zip, "META-INF/container.xml", """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles>
+                        <rootfile full-path="oebps\content.opf" media-type="application/oebps-package+xml"/>
+                      </rootfiles>
+                    </container>
+                    """);
+
+                var opfEntry = zip.CreateEntry("OEBPS/content.opf", CompressionLevel.Optimal);
+                using (var os = opfEntry.Open())
+                {
+                    const string opfXml = """
+                        <?xml version="1.0" encoding="euc-kr"?>
+                        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0.1">
+                          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                            <dc:identifier id="BookId">urn:uuid:99999999-8888-7777-6666-555555555555</dc:identifier>
+                            <dc:title>즉사 치트 1 & 외전</dc:title>
+                            <dc:creator>Tsuyoshi Fujitaka</dc:creator>
+                            <dc:publisher>서울문화사</dc:publisher>
+                            <dc:language>ko</dc:language>
+                            <meta name="calibre:series" content="즉사 치트가 너무 최강이라"/>
+                            <meta name="calibre:series_index" content="1"/>
+                            <meta name="cover" content="cover-img"/>
+                          </metadata>
+                          <manifest>
+                            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                            <item id="cover-img" href="표지.jpg" media-type="image/jpeg"/>
+                            <item id="cover-img" href="표지.jpg" media-type="image/jpeg"/>
+                            <item id="ch1" href="본문1.html" media-type="text/html"/>
+                          </manifest>
+                          <spine toc="ncx">
+                            <itemref idref="ch1"/>
+                            <itemref idref="missing-spine-item"/>
+                          </spine>
+                        </package>
+                        """;
+                    os.Write(cp949.GetBytes(opfXml));
+                }
+
+                var ncxEntry = zip.CreateEntry("OEBPS/toc.ncx", CompressionLevel.Optimal);
+                using (var ns = ncxEntry.Open())
+                {
+                    const string ncxXml = """
+                        <?xml version="1.0" encoding="euc-kr"?>
+                        <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                          <docTitle><text>즉사 치트 1</text></docTitle>
+                          <navMap>
+                            <navPoint playOrder="1">
+                              <navLabel><text>프롤로그 & 제1장</text></navLabel>
+                              <content src="missing_nav_target.xhtml"/>
+                            </navPoint>
+                          </navMap>
+                        </ncx>
+                        """;
+                    ns.Write(cp949.GetBytes(ncxXml));
+                }
+
+                var coverEntry = zip.CreateEntry("OEBPS/표지.jpg", CompressionLevel.Optimal);
+                using (var cs = coverEntry.Open())
+                {
+                    cs.Write(CreateSolidJpegBytes(80, 120));
+                }
+
+                var htmlEntry = zip.CreateEntry("OEBPS/본문1.html", CompressionLevel.Optimal);
+                using (var hs = htmlEntry.Open())
+                {
+                    var bodySentence = string.Concat(Enumerable.Repeat("이세계에서 시작되는 이야기 본문 텍스트입니다. ", 25));
+                    var htmlText = $"<html><head><meta charset=\"euc-kr\"/></head><body><p>{bodySentence}</p></body></html>";
+                    hs.Write(cp949.GetBytes(htmlText));
+                }
+            }
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var mediaErrorService = Substitute.For<IMediaErrorService>();
+            var bookService = new BookService(Substitute.For<ILogger<BookService>>(), ds, mediaErrorService, unitOfWork);
+
+            // 1. Page count must be 1 (not 0 / "읽을 수 없음") and cover must open cleanly
+            Assert.Equal(1, bookService.GetNumberOfPages(epubPath));
+            using (var cover = bookService.OpenCover(epubPath))
+            {
+                Assert.NotNull(cover);
+            }
+
+            // 2. Full scanner + WordCountAnalyzerService must succeed with positive WordCount and zero errors
+            var bookLibrary = new LibraryBuilder("QuirkBookLib", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("quirkadmin", "quirkadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            var scannedSeries = await context.Series
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.LibraryId == bookLibrary.Id);
+            Assert.Equal(1, scannedSeries.Pages);
+
+            var eventHub = Substitute.For<IEventHub>();
+            var wordAnalyzer = new WordCountAnalyzerService(
+                Substitute.For<ILogger<WordCountAnalyzerService>>(),
+                unitOfWork, eventHub, mediaErrorService, ds);
+            await wordAnalyzer.ScanSeries(bookLibrary.Id, scannedSeries.Id, forceUpdate: true);
+            context.ChangeTracker.Clear();
+
+            var afterWords = await context.Series.AsNoTracking().SingleAsync(s => s.Id == scannedSeries.Id);
+            Assert.True(afterWords.WordCount > 50, $"Expected WordCount > 50, got {afterWords.WordCount}");
+
+            // 3. Simulate pre-existing Pages == 0 ("읽을 수 없음") & stale MediaError row, then verify startup self-healer fixes both
+            var trackedSeries = await context.Series
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters).ThenInclude(c => c.Files)
+                .SingleAsync(s => s.Id == scannedSeries.Id);
+            trackedSeries.Pages = 0;
+            foreach (var v in trackedSeries.Volumes)
+            {
+                v.Pages = 0;
+                foreach (var c in v.Chapters)
+                {
+                    c.Pages = 0;
+                    foreach (var mf in c.Files) mf.Pages = 0;
+                }
+            }
+            context.MediaError.Add(new MediaError
+            {
+                Extension = ".epub",
+                FilePath = epubPath,
+                Details = "NoPages",
+                LibraryId = bookLibrary.Id,
+                Producer = MediaErrorProducer.BookService,
+                Reason = MediaErrorReason.NoPages
+            });
+            await unitOfWork.CommitAsync();
+            context.ChangeTracker.Clear();
+
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            var healed = await writer.HealGarbledEntitiesOnStartupAsync();
+            Assert.True(healed >= 1);
+            context.ChangeTracker.Clear();
+
+            var healedSeries = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.Id == scannedSeries.Id);
+            Assert.Equal(1, healedSeries.Pages);
+            Assert.All(healedSeries.Volumes.SelectMany(v => v.Chapters), c => Assert.Equal(1, c.Pages));
+            Assert.False(await context.MediaError.AnyAsync(e => e.FilePath == epubPath));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
     private static ScannerService CreateBookScannerService(IUnitOfWork unitOfWork, DirectoryService ds, IFileSystem fs, IMapper mapper)
     {
         var eventHub = Substitute.For<IEventHub>();

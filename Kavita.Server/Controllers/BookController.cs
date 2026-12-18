@@ -49,10 +49,12 @@ public class BookController(
                 await cacheService.Ensure(chapterId, ct: ct);
 
                 var file = cacheService.GetCachedFile(chapterId, mangaFile.FilePath);
-                using var book = await EpubReader.OpenBookAsync(file, BookService.LenientBookReaderOptions);
+                using var book = await Kavita.Services.Metadata.EpubEncodingHelper.OpenBookSmartAsync(file);
                 if (book == null) return NotFound();
 
-                bookTitle = book.Title;
+                bookTitle = !Kavita.Services.Metadata.EpubEncodingHelper.IsGarbledWithReplacementChars(book.Title)
+                    ? book.Title
+                    : (dto.SeriesName ?? Path.GetFileNameWithoutExtension(file));
 
                 break;
             }

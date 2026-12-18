@@ -79,26 +79,7 @@ public partial class BookService(
         }
     };
 
-    public static readonly EpubReaderOptions LenientBookReaderOptions = new()
-    {
-        PackageReaderOptions = new PackageReaderOptions
-        {
-            IgnoreMissingToc = true,
-            SkipInvalidManifestItems = true,
-        },
-        Epub2NcxReaderOptions = new Epub2NcxReaderOptions
-        {
-            IgnoreMissingContentForNavigationPoints = false
-        },
-        SpineReaderOptions = new SpineReaderOptions
-        {
-            IgnoreMissingManifestItems = false
-        },
-        BookCoverReaderOptions =  new BookCoverReaderOptions
-        {
-            Epub2MetadataIgnoreMissingManifestItem = true
-        }
-    };
+    public static readonly EpubReaderOptions LenientBookReaderOptions = Metadata.EpubEncodingHelper.FallbackLenientReaderOptions;
 
     private static bool HasClickableHrefPart(HtmlNode anchor)
     {
@@ -892,7 +873,7 @@ public partial class BookService(
             strictOpenError = ParseIssues.Describe(ex);
         }
 
-        return EpubReader.OpenBook(filePath, LenientBookReaderOptions);
+        return Metadata.EpubEncodingHelper.OpenBookSmart(filePath);
     }
 
     public ComicInfo? GetComicInfo(string filePath, out string? strictOpenError)
@@ -1053,7 +1034,7 @@ public partial class BookService(
                 return docReader.GetPageCount();
             }
 
-            using var epubBook = EpubReader.OpenBook(filePath, LenientBookReaderOptions);
+            using var epubBook = Metadata.EpubEncodingHelper.OpenBookSmart(filePath);
             return epubBook.GetReadingOrder().Count;
         }
         catch (Exception ex)
@@ -1102,7 +1083,7 @@ public partial class BookService(
     {
         try
         {
-            using var book = await EpubReader.OpenBookAsync(filePath, LenientBookReaderOptions);
+            using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(filePath);
             if (book == null) return null;
 
             var counter = 0;
@@ -1129,7 +1110,7 @@ public partial class BookService(
     {
         try
         {
-            using var book = await EpubReader.OpenBookAsync(filePath, LenientBookReaderOptions);
+            using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(filePath);
             if (book == null) return null;
 
             var counter = 0;
@@ -1156,7 +1137,7 @@ public partial class BookService(
         var ret = new Dictionary<int, int>();
         try
         {
-            using var book = await EpubReader.OpenBookAsync(bookFilePath, LenientBookReaderOptions);
+            using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(bookFilePath);
             if (book == null) return null;
 
             var mappings = await CreateKeyToPageMappingAsync(book);
@@ -1259,7 +1240,7 @@ public partial class BookService(
 
         try
         {
-            using var book = await EpubReader.OpenBookAsync(bookFilePath, LenientBookReaderOptions);
+            using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(bookFilePath);
             if (book == null) return 0;
 
             var doc = new HtmlDocument { OptionFixNestedTags = true };
@@ -1427,7 +1408,7 @@ public partial class BookService(
     public async Task<string> CopyImageToTempFromBook(int chapterId, BookmarkDto bookmarkDto, string cachedBookPath,
         CancellationToken ct = default)
     {
-        using var book = await EpubReader.OpenBookAsync(cachedBookPath, LenientBookReaderOptions);
+        using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(cachedBookPath);
 
         var counter = 0;
         var doc = new HtmlDocument { OptionFixNestedTags = true };
@@ -1546,7 +1527,7 @@ public partial class BookService(
     public async Task<BookResourceResultDto> GetResourceAsync(string bookFilePath, string requestedKey,
         CancellationToken ct = default)
     {
-        using var book = await EpubReader.OpenBookAsync(bookFilePath, LenientBookReaderOptions);
+        using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(bookFilePath);
         if (book == null) throw new KavitaNotFoundException();
         var key = CoalesceKeyForAnyFile(book, requestedKey);
 
@@ -1564,7 +1545,7 @@ public partial class BookService(
     {
         try
         {
-            using var book = await EpubReader.OpenBookAsync(filePath, LenientBookReaderOptions);
+            using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(filePath);
             if (book == null) return (null, 0);
 
             var readingOrder = await book.GetReadingOrderAsync();
@@ -1609,7 +1590,7 @@ public partial class BookService(
 
         try
         {
-            epubBook = EpubReader.OpenBook(filePath, LenientBookReaderOptions);
+            epubBook = Metadata.EpubEncodingHelper.OpenBookSmart(filePath);
             bookTitle = epubBook.Title?.Trim() ?? string.Empty;
         }
         catch (Exception)
@@ -1916,7 +1897,7 @@ public partial class BookService(
         CancellationToken ct = default)
     {
         var epubFilePath = chapter.Files.ElementAt(0).FilePath;
-        using var book = await EpubReader.OpenBookAsync(epubFilePath, LenientBookReaderOptions);
+        using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(epubFilePath);
         if (book == null) return [];
 
         var mappings = await CreateKeyToPageMappingAsync(book);
@@ -2079,7 +2060,7 @@ public partial class BookService(
             .First(k => k is { Name: AuthKeyHelper.ImageOnlyKeyName, Provider: AuthKeyProvider.System })
             .Key;
 
-        using var book = await EpubReader.OpenBookAsync(cachedEpubPath, LenientBookReaderOptions);
+        using var book = await Metadata.EpubEncodingHelper.OpenBookSmartAsync(cachedEpubPath);
         var mappings = await CreateKeyToPageMappingAsync(book);
         var apiBase = baseUrl + "book/" + chapterId + "/" + string.Format(BookApiUrl, authKey);
 
@@ -2143,11 +2124,12 @@ public partial class BookService(
             return OpenPdfCover(fileFilePath);
         }
 
-        var epubBook = EpubReader.OpenBook(fileFilePath, LenientBookReaderOptions);
-        if (epubBook == null) return null;
-
+        EpubBookRef? epubBook = null;
         try
         {
+            epubBook = Metadata.EpubEncodingHelper.OpenBookSmart(fileFilePath);
+            if (epubBook == null) return null;
+
             // Try to get the cover image from OPF file, if not set, try to parse it from all the files, then result to the first one.
             var coverImageContent = epubBook.Content.Cover
                                     ?? epubBook.Content.Images.Local.FirstOrDefault(file => Parser.IsCoverImage(file.FilePath))
@@ -2163,7 +2145,7 @@ public partial class BookService(
         }
         catch (Exception ex)
         {
-            epubBook.Dispose();
+            epubBook?.Dispose();
             logger.LogWarning(ex, "[BookService] There was a critical error and prevented thumbnail generation on {BookFile}. Defaulting to no cover image", fileFilePath);
             mediaErrorService.ReportMediaIssue(fileFilePath, MediaErrorProducer.BookService, MediaErrorReason.CoverFailed, ex);
         }

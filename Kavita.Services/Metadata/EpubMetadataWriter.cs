@@ -916,14 +916,114 @@ public partial class EpubMetadataWriter(
             await unitOfWork.CommitAsync(ct);
         }
 
+        // Heal existing EPUB chapters stuck at Pages == 0 ("읽을 수 없음") and recoverable EPUB MediaError rows
+        var zeroPageSeriesIds = await unitOfWork.DataContext.Series
+            .Where(s => s.Format == MangaFormat.Epub && s.Volumes.Any(v => v.Chapters.Any(c => c.Pages == 0)))
+            .Select(s => s.Id)
+            .ToListAsync(ct);
+
+        var recoveredFilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var zeroSeriesId in zeroPageSeriesIds)
+        {
+            var zeroSeries = await LoadSeriesGraphAsync(zeroSeriesId, ct);
+            if (zeroSeries == null) continue;
+
+            var seriesPagesFixed = false;
+            foreach (var volume in zeroSeries.Volumes)
+            {
+                foreach (var chapter in volume.Chapters.Where(c => c.Pages == 0))
+                {
+                    var totalChapterPages = 0;
+                    foreach (var mf in chapter.Files.Where(f => IsEpubExtension(f.FilePath) && File.Exists(f.FilePath)))
+                    {
+                        try
+                        {
+                            using var opened = EpubEncodingHelper.OpenBookSmart(mf.FilePath);
+                            var count = opened.GetReadingOrder().Count;
+                            if (count > 0)
+                            {
+                                mf.Pages = count;
+                                mf.AnalyzedFileWriteTimeUtc = null;
+                                MarkMangaFileDirtyForRescan(mf);
+                                totalChapterPages += count;
+                                recoveredFilePaths.Add(mf.FilePath);
+                            }
+                        }
+                        catch
+                        {
+                            // Genuinely unreadable file; leave untouched to avoid rescan loops
+                        }
+                    }
+
+                    if (totalChapterPages > 0)
+                    {
+                        chapter.Pages = totalChapterPages;
+                        seriesPagesFixed = true;
+                    }
+                }
+
+                if (seriesPagesFixed)
+                {
+                    volume.Pages = volume.Chapters.Sum(c => c.Pages);
+                }
+            }
+
+            if (seriesPagesFixed)
+            {
+                zeroSeries.Pages = zeroSeries.Volumes.Sum(v => v.Pages);
+                unitOfWork.SeriesRepository.Update(zeroSeries);
+                await unitOfWork.CommitAsync(ct);
+                librariesNeedingRescan.Add(zeroSeries.LibraryId);
+                healedCount++;
+            }
+        }
+
+        // Clear stale EPUB MediaError entries that OpenBookSmart can now open cleanly
+        var epubErrors = await unitOfWork.DataContext.MediaError
+            .Where(e => e.Extension == ".epub" || e.FilePath.EndsWith(".epub"))
+            .ToListAsync(ct);
+        var clearedErrors = new List<MediaError>();
+        foreach (var err in epubErrors)
+        {
+            if (recoveredFilePaths.Contains(err.FilePath))
+            {
+                clearedErrors.Add(err);
+                if (err.LibraryId is > 0) librariesNeedingRescan.Add(err.LibraryId.Value);
+                continue;
+            }
+
+            if (!File.Exists(err.FilePath)) continue;
+            try
+            {
+                using var opened = EpubEncodingHelper.OpenBookSmart(err.FilePath);
+                if (opened.GetReadingOrder().Count > 0)
+                {
+                    clearedErrors.Add(err);
+                    if (err.LibraryId is > 0) librariesNeedingRescan.Add(err.LibraryId.Value);
+                }
+            }
+            catch
+            {
+                // Keep legitimate media error for truly corrupt archive
+            }
+        }
+
+        if (clearedErrors.Count > 0)
+        {
+            unitOfWork.DataContext.MediaError.RemoveRange(clearedErrors);
+            await unitOfWork.CommitAsync(ct);
+        }
+
         foreach (var libId in librariesNeedingRescan)
         {
             TryEnqueueLibraryRescan(libId);
         }
 
-        if (healedCount > 0)
+        if (healedCount > 0 || clearedErrors.Count > 0)
         {
-            logger.LogInformation("[EpubMetadataWriter] Automatically healed {HealedCount} garbled EPUB series on startup", healedCount);
+            logger.LogInformation(
+                "[EpubMetadataWriter] Automatically healed {HealedCount} EPUB series and cleared {ClearedErrors} stale EPUB media errors on startup",
+                healedCount, clearedErrors.Count);
         }
 
         return healedCount;
@@ -952,7 +1052,7 @@ public partial class EpubMetadataWriter(
             CoverReplacementPlan? coverPlan = null;
 
             using (var sourceStream = new FileStream(epubPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var sourceZip = new ZipArchive(sourceStream, ZipArchiveMode.Read, leaveOpen: false))
+            using (var sourceZip = EpubEncodingHelper.OpenZipArchiveSmart(sourceStream, leaveOpen: false))
             {
                 opfZipPath = FindOpfZipPath(sourceZip);
                 var opfEntry = FindZipEntry(sourceZip, opfZipPath)
@@ -982,8 +1082,8 @@ public partial class EpubMetadataWriter(
                 await WriteTempEpubArchiveAsync(sourceZip, tempPath, opfZipPath, updatedOpfBytes, coverPlan, ct);
             }
 
-            // Re-open with BookService's lenient options to validate before replacing original
-            using (var validatedBook = EpubReader.OpenBook(tempPath, BookService.LenientBookReaderOptions))
+            // Re-open with OpenBookSmart to validate before replacing original
+            using (var validatedBook = EpubEncodingHelper.OpenBookSmart(tempPath))
             {
                 _ = validatedBook.Schema.Package.Metadata;
             }

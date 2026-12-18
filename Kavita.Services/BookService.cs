@@ -252,7 +252,7 @@ public partial class BookService(
             if (!book.Content.AllFiles.TryGetLocalFileRefByKey(key, out var bookFile) || bookFile == null) continue;
 
             var content = await bookFile.ReadContentAsBytesAsync();
-            importBuilder.Append(Encoding.UTF8.GetString(content));
+            importBuilder.Append(Metadata.EpubEncodingHelper.DecodeTextBytesSmart(content, out _));
         }
 
         stylesheetHtml = stylesheetHtml.Insert(0, importBuilder.ToString());
@@ -524,7 +524,7 @@ public partial class BookService(
                 {
                     var cssFile = book.Content.Css.GetLocalFileRefByKey(key);
 
-                    var stylesheetHtml = await cssFile.ReadContentAsync();
+                    var stylesheetHtml = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(cssFile);
                     var styleContent = await ScopeStyles(stylesheetHtml, apiBase, cssFile.FilePath, book, ct);
                     // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
                     if (styleContent != null)
@@ -1168,7 +1168,7 @@ public partial class BookService(
             foreach (var contentFileRef in bookPages)
             {
                 var page = mappings[contentFileRef.Key];
-                var content = await contentFileRef.ReadContentAsync();
+                var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(contentFileRef);
                 doc.LoadHtml(content);
 
                 var body = GetBodyOrCreate(doc, book);
@@ -1279,7 +1279,7 @@ public partial class BookService(
             for (var pageIndex = startPage; pageIndex <= endPage; pageIndex++)
             {
                 var contentFileRef = pageList[pageIndex];
-                var content = await contentFileRef.ReadContentAsync();
+                var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(contentFileRef);
                 doc.LoadHtml(content);
 
                 var body = GetBodyOrCreate(doc, book);
@@ -1441,7 +1441,7 @@ public partial class BookService(
                 continue;
             }
 
-            var content = await contentFileRef.ReadContentAsync();
+            var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(contentFileRef);
             doc.LoadHtml(content);
 
             var images = doc.DocumentNode.SelectNodes("//img")
@@ -1577,7 +1577,7 @@ public partial class BookService(
 
             if (contentRef == null) return (null, 0);
 
-            var content = await contentRef.ReadContentAsync();
+            var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(contentRef);
 
             var doc = new HtmlDocument { OptionFixNestedTags = true };
             doc.LoadHtml(EscapeTags(content));
@@ -1915,19 +1915,25 @@ public partial class BookService(
     public async Task<ICollection<BookChapterItem>> GenerateTableOfContents(Chapter chapter,
         CancellationToken ct = default)
     {
-        using var book = await EpubReader.OpenBookAsync(chapter.Files.ElementAt(0).FilePath, LenientBookReaderOptions);
+        var epubFilePath = chapter.Files.ElementAt(0).FilePath;
+        using var book = await EpubReader.OpenBookAsync(epubFilePath, LenientBookReaderOptions);
         if (book == null) return [];
 
         var mappings = await CreateKeyToPageMappingAsync(book);
 
         var navItems = await book.GetNavigationAsync();
         var chaptersList = new List<BookChapterItem>();
+        Dictionary<string, string>? cleanNcxTitles = null;
+        if (navItems != null && navItems.Any(ContainsGarbledNavigationTitle))
+        {
+            cleanNcxTitles = Metadata.EpubEncodingHelper.TryRecoverCleanNcxTitles(epubFilePath);
+        }
 
         if (navItems != null)
         {
             foreach (var navigationItem in navItems)
             {
-                var tocItem = CreateToCChapter(book, navigationItem, mappings);
+                var tocItem = CreateToCChapter(book, navigationItem, mappings, cleanNcxTitles);
                 if (tocItem != null)
                 {
                     chaptersList.Add(tocItem);
@@ -1945,7 +1951,7 @@ public partial class BookService(
 
         if (string.IsNullOrEmpty(tocPage)) return chaptersList;
         if (!book.Content.Html.TryGetLocalFileRefByKey(tocPage, out var file) || file == null) return chaptersList;
-        var content = await file.ReadContentAsync();
+        var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(file);
 
         var doc = new HtmlDocument();
         doc.LoadHtml(content);
@@ -1978,7 +1984,14 @@ public partial class BookService(
         return chaptersList;
     }
 
-    private static BookChapterItem? CreateToCChapter(EpubBookRef book, EpubNavigationItemRef navigationItem, Dictionary<string, int> mappings)
+    private static bool ContainsGarbledNavigationTitle(EpubNavigationItemRef item)
+    {
+        if (Metadata.EpubEncodingHelper.ContainsReplacementChar(item.Title)) return true;
+        return item.NestedItems != null && item.NestedItems.Any(ContainsGarbledNavigationTitle);
+    }
+
+    private static BookChapterItem? CreateToCChapter(EpubBookRef book, EpubNavigationItemRef navigationItem,
+        Dictionary<string, int> mappings, IReadOnlyDictionary<string, string>? cleanNcxTitles = null)
     {
         // Get the page mapping for the current navigation item
         var key = CoalesceKey(book, mappings, navigationItem.Link?.ContentFilePath);
@@ -1994,7 +2007,7 @@ public partial class BookService(
         {
             foreach (var nestedItem in navigationItem.NestedItems)
             {
-                var childItem = CreateToCChapter(book, nestedItem, mappings);
+                var childItem = CreateToCChapter(book, nestedItem, mappings, cleanNcxTitles);
                 if (childItem != null)
                 {
                     children.Add(childItem);
@@ -2005,9 +2018,21 @@ public partial class BookService(
         // Only create a BookChapterItem if we have a valid page or children
         if (page.HasValue || children.Count > 0)
         {
+            var title = navigationItem.Title ?? string.Empty;
+            if (cleanNcxTitles != null && Metadata.EpubEncodingHelper.ContainsReplacementChar(title) && navigationItem.Link?.ContentFilePath is { } linkPath)
+            {
+                var fullRef = string.IsNullOrEmpty(navigationItem.Link.Anchor)
+                    ? linkPath
+                    : $"{linkPath}#{navigationItem.Link.Anchor}";
+                if (cleanNcxTitles.TryGetValue(fullRef, out var clean) || cleanNcxTitles.TryGetValue(linkPath, out clean))
+                {
+                    title = clean;
+                }
+            }
+
             return new BookChapterItem
             {
-                Title = navigationItem.Title ?? string.Empty,
+                Title = title,
                 Page = page ?? 0, // You might want to handle this differently
                 Part = navigationItem.Link?.Anchor ?? string.Empty,
                 Children = children
@@ -2073,7 +2098,7 @@ public partial class BookService(
                     continue;
                 }
 
-                var content = await contentFileRef.ReadContentAsync();
+                var content = await Metadata.EpubEncodingHelper.ReadTextContentSmartAsync(contentFileRef);
                 if (contentFileRef.ContentType != EpubContentType.XHTML_1_1) return content;
 
                 // In more cases than not, due to this being XML not HTML, we need to escape the script tags.

@@ -5,7 +5,9 @@ using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Xml.Linq;
+using VersOne.Epub;
 
 namespace Kavita.Services.Metadata;
 
@@ -23,13 +25,18 @@ public sealed record FallbackOpfMetadata(
     string Language);
 
 /// <summary>
-/// Handles legacy CJK (CP949/EUC-KR, Shift_JIS/CP932, GB18030, Big5) OPF XML files and recovers
-/// clean metadata when VersOne.Epub produces U+FFFD replacement characters or XmlReader rejects non-UTF8 bytes.
+/// Handles legacy CJK (CP949/EUC-KR, Shift_JIS/CP932, GB18030, Big5) OPF XML, NCX, and XHTML files and recovers
+/// clean metadata and body text when VersOne.Epub produces U+FFFD replacement characters or XmlReader rejects non-UTF8 bytes.
 /// </summary>
 public static partial class EpubEncodingHelper
 {
     private static readonly XNamespace DcNs = "http://purl.org/dc/elements/1.1/";
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private static readonly HashSet<string> GenericHtmlTitles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cover", "표지", "untitled", "document", "index", "toc", "목차", "차례", "contents", "table of contents", "titlepage", "title page", "copyright", "판권", "original title", "navigation"
+    };
 
     static EpubEncodingHelper()
     {
@@ -43,6 +50,9 @@ public static partial class EpubEncodingHelper
 
     [GeneratedRegex(@"<\?xml[^>]*?encoding\s*=\s*[""'](?<enc>[^""']+)[""'][^>]*?\?>", RegexOptions.IgnoreCase)]
     private static partial Regex XmlEncodingAttrRegex();
+
+    [GeneratedRegex(@"<meta[^>]*?charset\s*=\s*[""']?\s*(?<enc>[A-Za-z0-9_\-]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlMetaCharsetRegex();
 
     [GeneratedRegex(@"(<\?xml[^>]*?encoding\s*=\s*[""'])([^""']+)([""'][^>]*?\?>)", RegexOptions.IgnoreCase)]
     private static partial Regex XmlEncodingReplaceRegex();
@@ -63,6 +73,70 @@ public static partial class EpubEncodingHelper
         return !string.IsNullOrEmpty(text) && text.Contains('\uFFFD');
     }
 
+    public static async Task<string> ReadTextContentSmartAsync(EpubLocalTextContentFileRef fileRef)
+    {
+        var rawBytes = await fileRef.ReadContentAsBytesAsync().ConfigureAwait(false);
+        return DecodeTextBytesSmart(rawBytes, out _);
+    }
+
+    public static string DecodeTextBytesSmart(byte[] rawBytes, out bool wasRecoveredFromLegacyEncoding)
+    {
+        wasRecoveredFromLegacyEncoding = false;
+        if (rawBytes.Length == 0) return string.Empty;
+
+        var span = rawBytes.AsSpan();
+        var hasUtf8Bom = span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF;
+        if (hasUtf8Bom)
+        {
+            span = span[3..];
+        }
+
+        if (span.Length >= 2 && ((span[0] == 0xFF && span[1] == 0xFE) || (span[0] == 0xFE && span[1] == 0xFF)))
+        {
+            var utf16 = span[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
+            return utf16.GetString(span[2..]);
+        }
+
+        var headerPreview = Encoding.ASCII.GetString(span[..Math.Min(span.Length, 1024)]);
+        var declaredEncodingName = ExtractDeclaredEncoding(headerPreview);
+
+        if (!string.IsNullOrEmpty(declaredEncodingName) && !IsUtfEncodingName(declaredEncodingName))
+        {
+            var declaredEnc = ResolveLegacyEncoding(declaredEncodingName);
+            if (declaredEnc != null)
+            {
+                // Verify it isn't actually clean UTF-8 with a stale legacy charset tag
+                try
+                {
+                    var utf8Candidate = StrictUtf8.GetString(span);
+                    var legacyCandidate = declaredEnc.GetString(span);
+                    if (ScoreDecodedXmlText(legacyCandidate) > ScoreDecodedXmlText(utf8Candidate))
+                    {
+                        wasRecoveredFromLegacyEncoding = true;
+                        return legacyCandidate;
+                    }
+
+                    return utf8Candidate;
+                }
+                catch (DecoderFallbackException)
+                {
+                    wasRecoveredFromLegacyEncoding = true;
+                    return declaredEnc.GetString(span);
+                }
+            }
+        }
+
+        try
+        {
+            return StrictUtf8.GetString(span);
+        }
+        catch (DecoderFallbackException)
+        {
+            wasRecoveredFromLegacyEncoding = true;
+            return DecodeBestLegacyCjk(span);
+        }
+    }
+
     public static XDocument LoadOpfDocumentSmart(Stream opfStream, out bool wasRecoveredFromLegacyEncoding)
     {
         using var ms = new MemoryStream();
@@ -72,58 +146,12 @@ public static partial class EpubEncodingHelper
 
     public static XDocument LoadOpfDocumentFromBytes(byte[] rawBytes, out bool wasRecoveredFromLegacyEncoding)
     {
-        wasRecoveredFromLegacyEncoding = false;
         if (rawBytes.Length == 0)
         {
             throw new InvalidDataException("Empty OPF stream.");
         }
 
-        var span = rawBytes.AsSpan();
-        var hasUtf8Bom = span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF;
-        if (hasUtf8Bom)
-        {
-            span = span[3..];
-        }
-
-        var prologPreview = Encoding.ASCII.GetString(span[..Math.Min(span.Length, 256)]);
-        var declaredEncodingName = ExtractDeclaredEncoding(prologPreview);
-
-        string? xmlText = null;
-
-        // 1. If an explicit non-UTF-8 encoding is declared (e.g. euc-kr, shift_jis), try it first
-        if (!string.IsNullOrEmpty(declaredEncodingName) && !IsUtfEncodingName(declaredEncodingName))
-        {
-            var declaredEnc = ResolveLegacyEncoding(declaredEncodingName);
-            if (declaredEnc != null)
-            {
-                xmlText = declaredEnc.GetString(span);
-                wasRecoveredFromLegacyEncoding = true;
-            }
-        }
-
-        // 2. Otherwise try strict UTF-8
-        if (xmlText == null)
-        {
-            if (span.Length >= 2 && ((span[0] == 0xFF && span[1] == 0xFE) || (span[0] == 0xFE && span[1] == 0xFF)))
-            {
-                var utf16 = span[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
-                xmlText = utf16.GetString(span[2..]);
-            }
-            else
-            {
-                try
-                {
-                    xmlText = StrictUtf8.GetString(span);
-                }
-                catch (DecoderFallbackException)
-                {
-                    // Raw bytes are NOT valid UTF-8 (e.g. CP949/EUC-KR or Shift_JIS without/wrong prolog!)
-                    xmlText = DecodeBestLegacyCjk(span);
-                    wasRecoveredFromLegacyEncoding = true;
-                }
-            }
-        }
-
+        var xmlText = DecodeTextBytesSmart(rawBytes, out wasRecoveredFromLegacyEncoding);
         var sanitized = IllegalXmlControlCharsRegex().Replace(xmlText, string.Empty);
         if (sanitized.Length > 0 && sanitized[0] == '\uFEFF')
         {
@@ -217,6 +245,12 @@ public static partial class EpubEncodingHelper
                 }
             }
 
+            // Fallback to NCX (<docTitle> / <docAuthor>) if OPF itself had U+FFFD baked in
+            if (string.IsNullOrWhiteSpace(title) || IsGarbledWithReplacementChars(title) || creators.Count == 0)
+            {
+                TrySupplementFromNcx(zip, ref title, creators);
+            }
+
             return new FallbackOpfMetadata(
                 Title: title,
                 Series: series,
@@ -231,6 +265,90 @@ public static partial class EpubEncodingHelper
         catch
         {
             return null;
+        }
+    }
+
+    public static Dictionary<string, string> TryRecoverCleanNcxTitles(string epubFilePath)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var fs = new FileStream(epubFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var zip = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+            var ncxEntry = zip.Entries.FirstOrDefault(e => e.FullName.EndsWith(".ncx", StringComparison.OrdinalIgnoreCase));
+            if (ncxEntry == null) return result;
+
+            using var ns = ncxEntry.Open();
+            var ncxDoc = LoadOpfDocumentSmart(ns, out _);
+            var ncxDir = Path.GetDirectoryName(ncxEntry.FullName.Replace('\\', '/'))?.Replace('\\', '/') ?? string.Empty;
+
+            foreach (var navPoint in ncxDoc.Descendants().Where(e => e.Name.LocalName == "navPoint"))
+            {
+                var labelText = navPoint.Elements().FirstOrDefault(e => e.Name.LocalName == "navLabel")
+                    ?.Elements().FirstOrDefault(e => e.Name.LocalName == "text")?.Value.Trim();
+                var contentSrc = (string?)navPoint.Elements().FirstOrDefault(e => e.Name.LocalName == "content")?.Attribute("src");
+                if (string.IsNullOrWhiteSpace(labelText) || IsGarbledWithReplacementChars(labelText) || string.IsNullOrWhiteSpace(contentSrc))
+                {
+                    continue;
+                }
+
+                var rawSrc = Uri.UnescapeDataString(contentSrc.Trim());
+                result.TryAdd(rawSrc, labelText);
+                var baseSrc = rawSrc.Split('#')[0];
+                result.TryAdd(baseSrc, labelText);
+                if (!string.IsNullOrEmpty(ncxDir))
+                {
+                    var combined = $"{ncxDir.TrimEnd('/')}/{rawSrc}";
+                    result.TryAdd(combined, labelText);
+                    result.TryAdd(combined.Split('#')[0], labelText);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed NCX
+        }
+
+        return result;
+    }
+
+    private static void TrySupplementFromNcx(ZipArchive zip, ref string title, List<string> creators)
+    {
+        var ncxEntry = zip.Entries.FirstOrDefault(e => e.FullName.EndsWith(".ncx", StringComparison.OrdinalIgnoreCase));
+        if (ncxEntry == null) return;
+
+        try
+        {
+            using var ns = ncxEntry.Open();
+            var ncxDoc = LoadOpfDocumentSmart(ns, out _);
+
+            if (string.IsNullOrWhiteSpace(title) || IsGarbledWithReplacementChars(title))
+            {
+                var ncxTitle = ncxDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "docTitle")
+                    ?.Elements().FirstOrDefault(e => e.Name.LocalName == "text")?.Value.Trim();
+                if (!string.IsNullOrWhiteSpace(ncxTitle)
+                    && !IsGarbledWithReplacementChars(ncxTitle)
+                    && !GenericHtmlTitles.Contains(ncxTitle))
+                {
+                    title = ncxTitle;
+                }
+            }
+
+            if (creators.Count == 0)
+            {
+                foreach (var docAuthor in ncxDoc.Descendants().Where(e => e.Name.LocalName == "docAuthor"))
+                {
+                    var authorText = docAuthor.Elements().FirstOrDefault(e => e.Name.LocalName == "text")?.Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(authorText) && !IsGarbledWithReplacementChars(authorText))
+                    {
+                        creators.Add(authorText);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Best effort NCX parse
         }
     }
 
@@ -260,10 +378,21 @@ public static partial class EpubEncodingHelper
         return null;
     }
 
-    private static string? ExtractDeclaredEncoding(string prolog)
+    private static string? ExtractDeclaredEncoding(string headerPreview)
     {
-        var m = XmlEncodingAttrRegex().Match(prolog);
-        return m.Success ? m.Groups["enc"].Value.Trim() : null;
+        var xmlMatch = XmlEncodingAttrRegex().Match(headerPreview);
+        if (xmlMatch.Success)
+        {
+            return xmlMatch.Groups["enc"].Value.Trim();
+        }
+
+        var htmlMatch = HtmlMetaCharsetRegex().Match(headerPreview);
+        if (htmlMatch.Success)
+        {
+            return htmlMatch.Groups["enc"].Value.Trim();
+        }
+
+        return null;
     }
 
     private static bool IsUtfEncodingName(string name)

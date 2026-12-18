@@ -391,6 +391,17 @@ public class Startup
             {
                 try
                 {
+                    using var healScope = app.ApplicationServices.CreateScope();
+                    var epubWriter = healScope.ServiceProvider.GetRequiredService<IEpubMetadataWriter>();
+                    await epubWriter.HealGarbledEntitiesOnStartupAsync();
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Failed to run startup EPUB encoding self-heal");
+                }
+
+                try
+                {
                     using var scope = app.ApplicationServices.CreateScope();
                     var licenseService = scope.ServiceProvider.GetRequiredService<ILicenseService>();
                     await licenseService.HasActiveLicense(true);

@@ -1042,6 +1042,172 @@ public class EpubMetadataWriterTests(ITestOutputHelper testOutputHelper) : Abstr
         }
     }
 
+    [Fact]
+    public async Task StartupSelfHeal_RecoversExistingGarbledDbSeriesAndLegacyBodyHtml_WithoutManualForceScan()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "HealLib");
+            var bookFolder = Path.Join(libraryRoot, "BookA");
+            Directory.CreateDirectory(bookFolder);
+
+            // Create an EPUB whose OPF was corrupted with U+FFFD, while its CP949 toc.ncx and XHTML body remain intact
+            var epubPath = Path.Join(bookFolder, "\uFFFD\uFFFD_01.epub");
+            var cp949 = Encoding.GetEncoding(949);
+            using (var zipFs = new FileStream(epubPath, FileMode.Create, FileAccess.Write))
+            using (var zip = new ZipArchive(zipFs, ZipArchiveMode.Create))
+            {
+                var mime = zip.CreateEntry("mimetype", CompressionLevel.NoCompression);
+                using (var ms = mime.Open())
+                {
+                    ms.Write(Encoding.ASCII.GetBytes("application/epub+zip"));
+                }
+
+                WriteTextEntry(zip, "META-INF/container.xml", """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles>
+                        <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                      </rootfiles>
+                    </container>
+                    """);
+
+                WriteTextEntry(zip, "OEBPS/content.opf", $"""
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0">
+                      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                        <dc:identifier id="BookId">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>
+                        <dc:title>{"\uFFFD\uFFFD\uFFFD\uFFFD"} 1</dc:title>
+                        <dc:creator>{"\uFFFD\uFFFD\uFFFD"}({"\uFFFD\uFFFD"})</dc:creator>
+                        <dc:language>ko</dc:language>
+                      </metadata>
+                      <manifest>
+                        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+                      </manifest>
+                      <spine toc="ncx">
+                        <itemref idref="ch1"/>
+                      </spine>
+                    </package>
+                    """);
+
+                var ncxEntry = zip.CreateEntry("OEBPS/toc.ncx", CompressionLevel.Optimal);
+                using (var ns = ncxEntry.Open())
+                {
+                    const string ncxText = """
+                        <?xml version="1.0" encoding="euc-kr"?>
+                        <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                          <docTitle><text>이지러진 달의 메르세데스 1권</text></docTitle>
+                          <docAuthor><text>파이어헤드</text></docAuthor>
+                          <navMap>
+                            <navPoint id="np-1" playOrder="1">
+                              <navLabel><text>제1장 달빛의 시작</text></navLabel>
+                              <content src="chapter1.xhtml"/>
+                            </navPoint>
+                          </navMap>
+                        </ncx>
+                        """;
+                    ns.Write(cp949.GetBytes(ncxText));
+                }
+
+                var htmlEntry = zip.CreateEntry("OEBPS/chapter1.xhtml", CompressionLevel.Optimal);
+                using (var hs = htmlEntry.Open())
+                {
+                    const string htmlText = """
+                        <html>
+                          <head><meta charset="euc-kr"/><title>이지러진 달의 메르세데스 1권</title></head>
+                          <body><p>한글 본문이 깨지지 않고 정상 출력됩니다.</p></body>
+                        </html>
+                        """;
+                    hs.Write(cp949.GetBytes(htmlText));
+                }
+            }
+
+            // Verify legacy CP949 body HTML decoding produces zero U+FFFD replacement chars
+            var rawHtmlBytes = cp949.GetBytes("<html><head><meta charset=\"euc-kr\"/></head><body><p>한글 본문 정상 복구</p></body></html>");
+            var decodedHtml = EpubEncodingHelper.DecodeTextBytesSmart(rawHtmlBytes, out var wasRecovered);
+            Assert.True(wasRecovered);
+            Assert.Contains("한글 본문 정상 복구", decodedHtml);
+            Assert.DoesNotContain("\uFFFD", decodedHtml);
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            var bookLibrary = new LibraryBuilder("HealBookLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("healadmin", "healadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            // Now simulate pre-existing garbled database state from an older container version
+            var existingSeries = await context.Series
+                .Include(s => s.Metadata).ThenInclude(m => m.People).ThenInclude(mp => mp.Person)
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters).ThenInclude(c => c.People).ThenInclude(cp => cp.Person)
+                .SingleAsync(s => s.LibraryId == bookLibrary.Id);
+
+            existingSeries.Name = "\uFFFD\uFFFD\uFFFD\uFFFD 1";
+            existingSeries.NormalizedName = "1";
+            existingSeries.SortName = "\uFFFD\uFFFD\uFFFD\uFFFD 1";
+            existingSeries.OriginalName = "\uFFFD\uFFFD\uFFFD\uFFFD 1";
+            existingSeries.Metadata.People.Clear();
+            var garbledPerson = new Kavita.Models.Builders.PersonBuilder("\uFFFD\uFFFD\uFFFD(\uFFFD\uFFFD)").Build();
+            context.Person.Add(garbledPerson);
+            await unitOfWork.CommitAsync();
+
+            existingSeries.Metadata.People.Add(new Kavita.Models.Entities.Person.SeriesMetadataPeople
+            {
+                PersonId = garbledPerson.Id,
+                Person = garbledPerson,
+                SeriesMetadataId = existingSeries.Metadata.Id,
+                SeriesMetadata = existingSeries.Metadata,
+                Role = PersonRole.Writer
+            });
+            foreach (var ch in existingSeries.Volumes.SelectMany(v => v.Chapters))
+            {
+                ch.Title = "\uFFFD\uFFFD\uFFFD\uFFFD 1";
+                ch.TitleName = "\uFFFD\uFFFD\uFFFD\uFFFD 1";
+                ch.People.Clear();
+            }
+            await unitOfWork.CommitAsync();
+            context.ChangeTracker.Clear();
+
+            // Run startup self-healer
+            var healedCount = await writer.HealGarbledEntitiesOnStartupAsync();
+            Assert.Equal(1, healedCount);
+            context.ChangeTracker.Clear();
+
+            var healedSeries = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Metadata).ThenInclude(m => m.People).ThenInclude(mp => mp.Person)
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .SingleAsync(s => s.Id == existingSeries.Id);
+
+            Assert.Equal("이지러진 달의 메르세데스 1권", healedSeries.Name);
+            Assert.DoesNotContain("\uFFFD", healedSeries.SortName);
+            Assert.All(healedSeries.Volumes.SelectMany(v => v.Chapters), c => Assert.Equal("이지러진 달의 메르세데스 1권", c.TitleName));
+            Assert.Contains(healedSeries.Metadata.People, mp => mp.Person.Name == "파이어헤드" && mp.Role == PersonRole.Writer);
+            Assert.DoesNotContain(healedSeries.Metadata.People, mp => mp.Person.Name.Contains('\uFFFD'));
+            Assert.False(await context.Person.AnyAsync(p => p.Name.Contains("\uFFFD")));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
     private static ScannerService CreateBookScannerService(IUnitOfWork unitOfWork, DirectoryService ds, IFileSystem fs, IMapper mapper)
     {
         var eventHub = Substitute.For<IEventHub>();

@@ -705,6 +705,230 @@ public partial class EpubMetadataWriter(
         return filesWritten;
     }
 
+    public async Task<int> HealGarbledEntitiesOnStartupAsync(CancellationToken ct = default)
+    {
+        const string fffd = "\uFFFD";
+        var garbledSeriesIds = await unitOfWork.DataContext.Series
+            .Where(s => s.Format == MangaFormat.Epub && (
+                s.Name.Contains(fffd)
+                || (s.SortName != null && s.SortName.Contains(fffd))
+                || (s.LocalizedName != null && s.LocalizedName.Contains(fffd))
+                || (s.OriginalName != null && s.OriginalName.Contains(fffd))
+                || s.Metadata.People.Any(mp => mp.Person.Name.Contains(fffd))
+                || s.Volumes.Any(v => v.Chapters.Any(c =>
+                    (c.Title != null && c.Title.Contains(fffd))
+                    || (c.TitleName != null && c.TitleName.Contains(fffd))
+                    || c.People.Any(cp => cp.Person.Name.Contains(fffd))))))
+            .Select(s => s.Id)
+            .ToListAsync(ct);
+
+        var healedCount = 0;
+        var librariesNeedingRescan = new HashSet<int>();
+
+        foreach (var seriesId in garbledSeriesIds)
+        {
+            var series = await LoadSeriesGraphAsync(seriesId, ct);
+            if (series == null) continue;
+
+            var changed = false;
+            string? primaryRecoveredSeries = null;
+            string? primaryRecoveredTitle = null;
+            var recoveredWriters = new List<string>();
+
+            foreach (var chapter in series.Volumes.SelectMany(v => v.Chapters))
+            {
+                var garbledChapterPeople = chapter.People
+                    .Where(cp => EpubEncodingHelper.ContainsReplacementChar(cp.Person.Name))
+                    .ToList();
+                if (garbledChapterPeople.Count > 0)
+                {
+                    foreach (var cp in garbledChapterPeople)
+                    {
+                        chapter.People.Remove(cp);
+                    }
+
+                    changed = true;
+                }
+
+                var epubFile = chapter.Files.FirstOrDefault(f => IsEpubExtension(f.FilePath) && File.Exists(f.FilePath));
+                if (epubFile == null) continue;
+
+                var recovered = EpubEncodingHelper.TryExtractCleanOpfMetadata(epubFile.FilePath);
+                var fileDerived = EpubEncodingHelper.TryDeriveCleanTitleFromFilePath(epubFile.FilePath);
+
+                var cleanChapterTitle = !string.IsNullOrWhiteSpace(recovered?.Title) && !EpubEncodingHelper.IsGarbledWithReplacementChars(recovered.Title)
+                    ? recovered.Title.Trim()
+                    : fileDerived;
+
+                if (!string.IsNullOrWhiteSpace(cleanChapterTitle))
+                {
+                    primaryRecoveredTitle ??= cleanChapterTitle;
+                    if (EpubEncodingHelper.ContainsReplacementChar(chapter.Title))
+                    {
+                        chapter.Title = cleanChapterTitle;
+                        changed = true;
+                    }
+
+                    if (EpubEncodingHelper.ContainsReplacementChar(chapter.TitleName))
+                    {
+                        chapter.TitleName = cleanChapterTitle;
+                        changed = true;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(recovered?.Series) && !EpubEncodingHelper.IsGarbledWithReplacementChars(recovered.Series))
+                {
+                    primaryRecoveredSeries ??= recovered.Series.Trim();
+                }
+
+                if (recovered?.Creators is { Count: > 0 })
+                {
+                    foreach (var creator in recovered.Creators.Where(c => !string.IsNullOrWhiteSpace(c) && !EpubEncodingHelper.ContainsReplacementChar(c)))
+                    {
+                        recoveredWriters.Add(creator.Trim());
+                    }
+                }
+            }
+
+            var garbledSeriesPeople = series.Metadata.People
+                .Where(mp => EpubEncodingHelper.ContainsReplacementChar(mp.Person.Name))
+                .ToList();
+            if (garbledSeriesPeople.Count > 0)
+            {
+                foreach (var mp in garbledSeriesPeople)
+                {
+                    series.Metadata.People.Remove(mp);
+                }
+
+                changed = true;
+            }
+
+            foreach (var writerName in recoveredWriters.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var normWriter = writerName.ToNormalized();
+                if (string.IsNullOrEmpty(normWriter)) continue;
+
+                var person = await unitOfWork.DataContext.Person
+                    .FirstOrDefaultAsync(p => p.NormalizedName == normWriter, ct);
+                if (person == null)
+                {
+                    person = new Kavita.Models.Builders.PersonBuilder(writerName).Build();
+                    unitOfWork.DataContext.Person.Add(person);
+                    await unitOfWork.CommitAsync(ct);
+                }
+
+                if (!series.Metadata.People.Any(mp => mp.PersonId == person.Id && mp.Role == PersonRole.Writer))
+                {
+                    series.Metadata.People.Add(new SeriesMetadataPeople
+                    {
+                        PersonId = person.Id,
+                        Person = person,
+                        SeriesMetadataId = series.Metadata.Id,
+                        SeriesMetadata = series.Metadata,
+                        Role = PersonRole.Writer
+                    });
+                    changed = true;
+                }
+
+                foreach (var chapter in series.Volumes.SelectMany(v => v.Chapters))
+                {
+                    if (!chapter.People.Any(cp => cp.PersonId == person.Id && cp.Role == PersonRole.Writer))
+                    {
+                        chapter.People.Add(new ChapterPeople
+                        {
+                            PersonId = person.Id,
+                            Person = person,
+                            ChapterId = chapter.Id,
+                            Chapter = chapter,
+                            Role = PersonRole.Writer
+                        });
+                        changed = true;
+                    }
+                }
+            }
+
+            var candidateSeriesName = primaryRecoveredSeries ?? primaryRecoveredTitle;
+            if (!string.IsNullOrWhiteSpace(candidateSeriesName) && EpubEncodingHelper.ContainsReplacementChar(series.Name))
+            {
+                var cleanNorm = candidateSeriesName.ToNormalized();
+                if (!string.IsNullOrEmpty(cleanNorm))
+                {
+                    var collidesWithOther = await unitOfWork.DataContext.Series
+                        .AnyAsync(s => s.LibraryId == series.LibraryId && s.Id != series.Id && s.NormalizedName == cleanNorm, ct);
+                    if (!collidesWithOther)
+                    {
+                        series.Name = candidateSeriesName;
+                        series.NormalizedName = cleanNorm;
+                        if (string.IsNullOrWhiteSpace(series.SortName) || EpubEncodingHelper.ContainsReplacementChar(series.SortName))
+                        {
+                            series.SortName = candidateSeriesName;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(series.OriginalName) || EpubEncodingHelper.ContainsReplacementChar(series.OriginalName))
+                        {
+                            series.OriginalName = candidateSeriesName;
+                            series.NormalizedOriginalName = cleanNorm;
+                        }
+
+                        changed = true;
+                    }
+                    else
+                    {
+                        foreach (var mf in series.Volumes.SelectMany(v => v.Chapters).SelectMany(c => c.Files))
+                        {
+                            MarkMangaFileDirtyForRescan(mf);
+                        }
+
+                        librariesNeedingRescan.Add(series.LibraryId);
+                        changed = true;
+                    }
+                }
+            }
+
+            if (EpubEncodingHelper.ContainsReplacementChar(series.LocalizedName))
+            {
+                series.LocalizedName = string.Empty;
+                series.NormalizedLocalizedName = string.Empty;
+                changed = true;
+            }
+
+            if (EpubEncodingHelper.ContainsReplacementChar(series.SortName) && !EpubEncodingHelper.ContainsReplacementChar(series.Name))
+            {
+                series.SortName = series.Name;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                unitOfWork.SeriesRepository.Update(series);
+                await unitOfWork.CommitAsync(ct);
+                healedCount++;
+            }
+        }
+
+        // Remove orphaned Person rows containing U+FFFD
+        var orphanGarbledPeople = await unitOfWork.DataContext.Person
+            .Where(p => p.Name.Contains(fffd) && !p.SeriesMetadataPeople.Any() && !p.ChapterPeople.Any())
+            .ToListAsync(ct);
+        if (orphanGarbledPeople.Count > 0)
+        {
+            unitOfWork.DataContext.Person.RemoveRange(orphanGarbledPeople);
+            await unitOfWork.CommitAsync(ct);
+        }
+
+        foreach (var libId in librariesNeedingRescan)
+        {
+            TryEnqueueLibraryRescan(libId);
+        }
+
+        if (healedCount > 0)
+        {
+            logger.LogInformation("[EpubMetadataWriter] Automatically healed {HealedCount} garbled EPUB series on startup", healedCount);
+        }
+
+        return healedCount;
+    }
+
     public async Task<bool> WriteMetadataToFileAsync(string epubPath, EpubMetadataWriteRequest request,
         string? backupDestinationPath = null, CancellationToken ct = default)
     {

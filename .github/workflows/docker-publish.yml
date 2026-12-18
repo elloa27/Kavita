@@ -106,7 +106,19 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          provenance: false
+          sbom: false
+          outputs: type=image,push=true,oci-mediatypes=false
           tags: |
             ghcr.io/${{ steps.owner.outputs.name }}/kavita:latest
             ghcr.io/${{ steps.owner.outputs.name }}/kavita:sha-${{ github.sha }}
+
+      - name: Verify Unraid Docker v2 Manifest Compatibility
+        run: |
+          TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:${{ steps.owner.outputs.name }}/kavita:pull" | jq -r .token)
+          MEDIA_TYPE=$(curl -fsSL \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+            "https://ghcr.io/v2/${{ steps.owner.outputs.name }}/kavita/manifests/latest" | jq -r .mediaType)
+          echo "Verified GHCR manifest mediaType for Unraid: $MEDIA_TYPE"
+          test "$MEDIA_TYPE" = "application/vnd.docker.distribution.manifest.v2+json"

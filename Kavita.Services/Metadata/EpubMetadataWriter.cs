@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
@@ -29,13 +30,15 @@ using VersOne.Epub;
 
 namespace Kavita.Services.Metadata;
 
-public class EpubMetadataWriter(
+public partial class EpubMetadataWriter(
     IUnitOfWork unitOfWork,
     IDirectoryService directoryService,
     IEpubMetadataSettingsService epubSettingsService,
     ICacheService cacheService,
     ILogger<EpubMetadataWriter> logger) : IEpubMetadataWriter
 {
+    [GeneratedRegex(@"^(?<base>.+?)(?:[\s\-_]+(?:제?\s*(?<v1>\d+(?:\.\d+)?)\s*(?:권|巻)|(?:vol\.?|volume|v)\s*(?<v2>\d+(?:\.\d+)?)|[\(\[](?<v3>\d+(?:\.\d+)?)[\)\]]|(?<v4>\d{1,3})))(?:\s*(?:\((?:완결|완)\)|\[(?:완결|완)\]))?\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex TrailingBookVolumeRegex();
     private static readonly XNamespace DcNs = "http://purl.org/dc/elements/1.1/";
     private static readonly XNamespace OpfNs = "http://www.idpf.org/2007/opf";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -312,20 +315,52 @@ public class EpubMetadataWriter(
         var (currentSeriesName, currentVolumeIndex, isGrouped) =
             GetCurrentChapterSeriesState(chapter, chapter.Volume, series, totalChaptersInSeries);
 
-        var existingNames = await unitOfWork.DataContext.Series
+        var (suggestedBase, suggestedVol) = ExtractSuggestedBaseAndVolume(chapter, chapter.Volume, series.Name);
+
+        var otherSeriesRows = await unitOfWork.DataContext.Series
             .AsNoTracking()
-            .Where(s => s.LibraryId == series.LibraryId && (isGrouped || s.Id != series.Id))
+            .Where(s => s.LibraryId == series.LibraryId)
             .OrderBy(s => s.Name)
+            .Select(s => new { s.Id, s.Name })
+            .ToListAsync(ct);
+
+        var existingNames = otherSeriesRows
+            .Where(s => isGrouped || s.Id != series.Id)
             .Select(s => s.Name)
             .Distinct()
-            .ToListAsync(ct);
+            .ToList();
+
+        var normBase = !EpubEncodingHelper.IsGarbledWithReplacementChars(suggestedBase)
+            ? suggestedBase.ToNormalized()
+            : string.Empty;
+
+        var candidates = otherSeriesRows
+            .Where(s => s.Id != series.Id)
+            .Select(s =>
+            {
+                var (_, volGuess) = SplitTitleIntoBaseAndVolume(s.Name);
+                var similarity = ComputePrefixSimilarity(normBase, s.Name.ToNormalized());
+                return (Similarity: similarity, Dto: new LibrarySeriesCandidateDto
+                {
+                    SeriesId = s.Id,
+                    Name = s.Name,
+                    SuggestedVolumeIndex = volGuess ?? string.Empty,
+                });
+            })
+            .OrderByDescending(x => x.Similarity)
+            .ThenBy(x => x.Dto.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Select(x => x.Dto)
+            .ToList();
 
         return new ChapterEpubSeriesInfoDto
         {
             WriteMetadataEnabled = writeEnabled,
             SeriesName = currentSeriesName,
             VolumeIndex = currentVolumeIndex,
+            SuggestedBaseSeriesName = EpubEncodingHelper.IsGarbledWithReplacementChars(suggestedBase) ? string.Empty : suggestedBase,
+            SuggestedVolumeIndex = suggestedVol ?? string.Empty,
             ExistingLibrarySeriesNames = existingNames,
+            LibrarySeriesCandidates = candidates,
         };
     }
 
@@ -374,17 +409,20 @@ public class EpubMetadataWriter(
         }
         else
         {
-            var normalizedTarget = targetSeriesName.ToNormalized();
-            existingTargetSeries = await unitOfWork.DataContext.Series
-                .AsNoTracking()
-                .FirstOrDefaultAsync(s =>
-                    s.LibraryId == library.Id &&
-                    (s.NormalizedName == normalizedTarget || s.NormalizedLocalizedName == normalizedTarget), ct);
-
+            existingTargetSeries = await FindExistingSeriesByTargetNameAsync(library.Id, targetSeriesName, excludeSeriesId: null, ct);
             effectiveSeriesName = existingTargetSeries?.Name ?? targetSeriesName;
-            effectiveVolIndex = !string.IsNullOrEmpty(requestedVolIndex)
-                ? requestedVolIndex
-                : await NextAvailableVolumeIndexAsync(library.Id, existingTargetSeries, series.Id, chapter.Id, ct);
+
+            if (!string.IsNullOrEmpty(requestedVolIndex))
+            {
+                effectiveVolIndex = requestedVolIndex;
+            }
+            else
+            {
+                var inferredVol = ExtractLikelyVolumeIndexFromBook(chapter, chapter.Volume, series.Name);
+                effectiveVolIndex = !string.IsNullOrEmpty(inferredVol)
+                    ? inferredVol
+                    : await NextAvailableVolumeIndexAsync(library.Id, existingTargetSeries, series.Id, chapter.Id, ct);
+            }
         }
 
         var regroupNeeded = !string.Equals(effectiveSeriesName, currentSeriesName, StringComparison.Ordinal) ||
@@ -397,6 +435,12 @@ public class EpubMetadataWriter(
         }
 
         var baseRequest = BuildChapterWriteRequest(chapter, chapter.Volume, series);
+        var repairedTitle = ResolveCleanTitleForRegroupedChapter(chapter, epubFiles[0].FilePath, effectiveSeriesName, effectiveVolIndex);
+        if (!string.IsNullOrWhiteSpace(repairedTitle))
+        {
+            baseRequest = baseRequest with { Title = repairedTitle };
+        }
+
         var request = string.IsNullOrEmpty(effectiveSeriesName)
             ? baseRequest with
             {
@@ -452,13 +496,8 @@ public class EpubMetadataWriter(
         var (writeEnabled, backupEnabled) = await epubSettingsService.GetLibrarySettingsAsync(sourceSeries.LibraryId, ct);
         if (!writeEnabled) return null;
 
-        var normalizedTarget = targetSeriesName.Trim().ToNormalized();
-        var targetStub = await unitOfWork.DataContext.Series
-            .AsNoTracking()
-            .FirstOrDefaultAsync(s =>
-                s.LibraryId == sourceSeries.LibraryId &&
-                s.Id != sourceSeriesId &&
-                (s.NormalizedName == normalizedTarget || s.NormalizedLocalizedName == normalizedTarget), ct);
+        var targetStub = await FindExistingSeriesByTargetNameAsync(
+            sourceSeries.LibraryId, targetSeriesName.Trim(), excludeSeriesId: sourceSeriesId, ct);
         if (targetStub == null) return null;
 
         var targetSeries = await LoadSeriesGraphAsync(targetStub.Id, ct);
@@ -474,15 +513,19 @@ public class EpubMetadataWriter(
             .Select(v => v.Name)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        if (promotedIds.Count > 0)
+        if (promotedIds.Count > 0 && usedVolumes.Count == 0)
         {
-            usedVolumes.Add("1");
+            var targetFirstChap = targetSeries.Volumes.SelectMany(v => v.Chapters).FirstOrDefault();
+            var targetFirstVol = targetSeries.Volumes.FirstOrDefault();
+            var promotedVol = targetFirstChap != null && targetFirstVol != null
+                ? ExtractLikelyVolumeIndexFromBook(targetFirstChap, targetFirstVol, targetSeries.Name) ?? "1"
+                : "1";
+            usedVolumes.Add(promotedVol);
         }
 
-        var maxTargetVol = targetSeries.Volumes
-            .Where(v => !v.MinNumber.Is(Parser.LooseLeafVolumeNumber) && !v.MaxNumber.Is(Parser.SpecialVolumeNumber) && v.MinNumber > 0)
-            .Select(v => v.MaxNumber)
-            .DefaultIfEmpty(promotedIds.Count > 0 ? 1f : 0f)
+        var maxTargetVol = usedVolumes
+            .Select(v => float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : 0f)
+            .DefaultIfEmpty(0f)
             .Max();
         var nextVol = Math.Max(1, (int)MathF.Floor(maxTargetVol) + 1);
 
@@ -499,7 +542,7 @@ public class EpubMetadataWriter(
                 .ToList();
             if (epubFiles.Count == 0) continue;
 
-            var candidateVol = ResolveChapterVolumeIndex(chapter, volume);
+            var candidateVol = ExtractLikelyVolumeIndexFromBook(chapter, volume, sourceSeries.Name);
             string assignedVol;
             if (!string.IsNullOrEmpty(candidateVol) && usedVolumes.Add(candidateVol))
             {
@@ -516,8 +559,10 @@ public class EpubMetadataWriter(
                 nextVol++;
             }
 
+            var repairedTitle = ResolveCleanTitleForRegroupedChapter(chapter, epubFiles[0].FilePath, targetSeries.Name, assignedVol);
             var request = new EpubMetadataWriteRequest
             {
+                Title = repairedTitle,
                 SeriesName = targetSeries.Name,
                 SeriesSortName = targetSeries.SortName,
                 VolumeIndex = assignedVol,
@@ -548,6 +593,116 @@ public class EpubMetadataWriter(
         cacheService.CleanupChapters(updatedChapterIds.Distinct().ToArray());
         TryEnqueueLibraryRescan(sourceSeries.LibraryId);
         return targetSeries.Id;
+    }
+
+    public async Task<int> BatchMergeSeriesAsync(int libraryId, string targetSeriesName,
+        IReadOnlyCollection<int> seriesIds, CancellationToken ct = default)
+    {
+        var trimmedTarget = targetSeriesName?.Trim() ?? string.Empty;
+        if (libraryId <= 0 || string.IsNullOrEmpty(trimmedTarget) || seriesIds.Count == 0) return 0;
+
+        var (_, backupEnabled) = await epubSettingsService.GetLibrarySettingsAsync(libraryId, ct);
+        var existingTarget = await FindExistingSeriesByTargetNameAsync(libraryId, trimmedTarget, excludeSeriesId: null, ct);
+        var effectiveSeriesName = existingTarget?.Name ?? trimmedTarget;
+        var effectiveSortName = existingTarget?.SortName;
+
+        var allTargetIds = seriesIds.ToHashSet();
+        if (existingTarget != null)
+        {
+            allTargetIds.Add(existingTarget.Id);
+        }
+
+        var loadedSeriesList = new List<Series>();
+        foreach (var sid in allTargetIds)
+        {
+            var s = await LoadSeriesGraphAsync(sid, ct);
+            if (s != null && s.LibraryId == libraryId && s.Library.Type == LibraryType.Book)
+            {
+                loadedSeriesList.Add(s);
+            }
+        }
+
+        if (loadedSeriesList.Count == 0) return 0;
+
+        var chapterItems = loadedSeriesList
+            .SelectMany(s => s.Volumes.SelectMany(v => v.Chapters.Select(c =>
+            {
+                var inferred = ExtractLikelyVolumeIndexFromBook(c, v, s.Name);
+                var parsedNum = float.TryParse(inferred, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) && n > 0
+                    ? n
+                    : (float?)null;
+                return (Series: s, Volume: v, Chapter: c, InferredVol: inferred, ParsedNum: parsedNum);
+            })))
+            .OrderBy(x => x.ParsedNum ?? float.MaxValue)
+            .ThenBy(x => x.Series.SortName, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(x => x.Chapter.SortOrder)
+            .ThenBy(x => x.Chapter.Id)
+            .ToList();
+
+        var usedVolumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var nextSequential = 1;
+        var updatedChapterIds = new List<int>();
+        var filesWritten = 0;
+
+        foreach (var item in chapterItems)
+        {
+            var epubFiles = item.Chapter.Files
+                .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
+                .ToList();
+            if (epubFiles.Count == 0) continue;
+
+            string assignedVol;
+            if (!string.IsNullOrEmpty(item.InferredVol) && usedVolumes.Add(item.InferredVol))
+            {
+                assignedVol = item.InferredVol;
+            }
+            else
+            {
+                while (!usedVolumes.Add(nextSequential.ToString(CultureInfo.InvariantCulture)))
+                {
+                    nextSequential++;
+                }
+
+                assignedVol = nextSequential.ToString(CultureInfo.InvariantCulture);
+                nextSequential++;
+            }
+
+            var repairedTitle = ResolveCleanTitleForRegroupedChapter(item.Chapter, epubFiles[0].FilePath, effectiveSeriesName, assignedVol);
+            var req = new EpubMetadataWriteRequest
+            {
+                Title = repairedTitle,
+                SeriesName = effectiveSeriesName,
+                SeriesSortName = effectiveSortName,
+                VolumeIndex = assignedVol,
+                ForceStandalone = false,
+            };
+
+            var chapterWritten = false;
+            foreach (var mf in epubFiles)
+            {
+                var backupPath = backupEnabled ? ResolveBackupPath(item.Series.Library, mf) : null;
+                if (await WriteMetadataToFileAsync(mf.FilePath, req, backupPath, ct))
+                {
+                    MarkMangaFileDirtyForRescan(mf);
+                    filesWritten++;
+                    chapterWritten = true;
+                }
+            }
+
+            if (chapterWritten)
+            {
+                updatedChapterIds.Add(item.Chapter.Id);
+            }
+        }
+
+        if (filesWritten > 0)
+        {
+            await unitOfWork.CommitAsync(ct);
+            cacheService.CleanupChapters(updatedChapterIds.Distinct().ToArray());
+            TryEnqueueLibraryRescan(libraryId);
+        }
+
+        return filesWritten;
     }
 
     public async Task<bool> WriteMetadataToFileAsync(string epubPath, EpubMetadataWriteRequest request,
@@ -583,7 +738,7 @@ public class EpubMetadataWriter(
                 XDocument opfDoc;
                 await using (var opfReadStream = opfEntry.Open())
                 {
-                    opfDoc = await XDocument.LoadAsync(opfReadStream, LoadOptions.None, ct);
+                    opfDoc = EpubEncodingHelper.LoadOpfDocumentSmart(opfReadStream, out _);
                 }
 
                 var package = opfDoc.Root;
@@ -642,7 +797,7 @@ public class EpubMetadataWriter(
                              ?? throw new InvalidDataException("Missing META-INF/container.xml in epub.");
 
         using var stream = containerEntry.Open();
-        var containerDoc = XDocument.Load(stream);
+        var containerDoc = EpubEncodingHelper.LoadOpfDocumentSmart(stream, out _);
         var rootFile = containerDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "rootfile");
         var fullPath = (string?)rootFile?.Attribute("full-path");
         if (string.IsNullOrWhiteSpace(fullPath))
@@ -1470,7 +1625,7 @@ public class EpubMetadataWriter(
 
         // FolderChangeCheck.IsWrittenBeforeScan requires series.LastFolderScanned to be strictly in a later second than writeTimeUtc.ToLocalTime()
         var minScannedLocal = writeTimeUtc.ToLocalTime().Truncate(TimeSpan.TicksPerSecond).AddSeconds(1);
-        if (series.LastFolderScanned <= writeTimeUtc.ToLocalTime().Truncate(TimeSpan.TicksPerSecond))
+        if (series.LastFolderScanned < minScannedLocal)
         {
             series.UpdateLastFolderScanned(minScannedLocal);
             unitOfWork.SeriesRepository.Update(series);
@@ -1577,15 +1732,22 @@ public class EpubMetadataWriter(
         if (promoteSingleLooseLeafToVolOne && isSingleLooseLeaf)
         {
             var chapter = allChapters[0];
+            var volume = targetSeries.Volumes.First();
             var epubFiles = chapter.Files
                 .Where(f => f.Format == MangaFormat.Epub && IsEpubExtension(f.FilePath))
                 .ToList();
 
+            var promotedVol = ExtractLikelyVolumeIndexFromBook(chapter, volume, targetSeries.Name) ?? "1";
+            var repairedTitle = epubFiles.Count > 0
+                ? ResolveCleanTitleForRegroupedChapter(chapter, epubFiles[0].FilePath, targetSeries.Name, promotedVol)
+                : null;
+
             var promoteReq = new EpubMetadataWriteRequest
             {
+                Title = repairedTitle,
                 SeriesName = targetSeries.Name,
                 SeriesSortName = targetSeries.SortName,
-                VolumeIndex = "1",
+                VolumeIndex = promotedVol,
                 ForceStandalone = false,
             };
 
@@ -1651,6 +1813,159 @@ public class EpubMetadataWriter(
         }
 
         return updatedIds;
+    }
+
+    private async Task<Series?> FindExistingSeriesByTargetNameAsync(int libraryId, string targetSeriesName,
+        int? excludeSeriesId, CancellationToken ct)
+    {
+        var trimmed = targetSeriesName.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return null;
+
+        var normalizedTarget = trimmed.ToNormalized();
+        if (string.IsNullOrEmpty(normalizedTarget))
+        {
+            return await unitOfWork.DataContext.Series
+                .AsNoTracking()
+                .FirstOrDefaultAsync(s =>
+                    s.LibraryId == libraryId &&
+                    (excludeSeriesId == null || s.Id != excludeSeriesId.Value) &&
+                    s.Name == trimmed, ct);
+        }
+
+        return await unitOfWork.DataContext.Series
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s =>
+                s.LibraryId == libraryId &&
+                (excludeSeriesId == null || s.Id != excludeSeriesId.Value) &&
+                (s.NormalizedName == normalizedTarget ||
+                 (!string.IsNullOrEmpty(s.NormalizedLocalizedName) && s.NormalizedLocalizedName == normalizedTarget)), ct);
+    }
+
+    private static string? ExtractLikelyVolumeIndexFromBook(Chapter chapter, Volume volume, string? seriesName)
+    {
+        var explicitVol = ResolveChapterVolumeIndex(chapter, volume);
+        if (!string.IsNullOrEmpty(explicitVol)) return explicitVol;
+
+        foreach (var candidateText in new[]
+                 {
+                     chapter.TitleName,
+                     chapter.Title,
+                     seriesName,
+                     Path.GetFileNameWithoutExtension(chapter.Files.FirstOrDefault()?.FilePath ?? string.Empty)
+                 })
+        {
+            var (_, volGuess) = SplitTitleIntoBaseAndVolume(candidateText);
+            if (!string.IsNullOrEmpty(volGuess))
+            {
+                return volGuess;
+            }
+        }
+
+        return null;
+    }
+
+    private static (string BaseSeriesName, string? VolumeIndex) ExtractSuggestedBaseAndVolume(
+        Chapter chapter, Volume volume, string seriesName)
+    {
+        var explicitVol = ResolveChapterVolumeIndex(chapter, volume);
+        foreach (var candidateText in new[]
+                 {
+                     seriesName,
+                     chapter.TitleName,
+                     chapter.Title,
+                     Path.GetFileNameWithoutExtension(chapter.Files.FirstOrDefault()?.FilePath ?? string.Empty)
+                 })
+        {
+            if (string.IsNullOrWhiteSpace(candidateText)) continue;
+            var (baseTitle, volGuess) = SplitTitleIntoBaseAndVolume(candidateText);
+            if (!EpubEncodingHelper.IsGarbledWithReplacementChars(baseTitle) && !string.IsNullOrEmpty(baseTitle))
+            {
+                return (baseTitle, explicitVol ?? volGuess);
+            }
+        }
+
+        return (seriesName.Trim(), explicitVol);
+    }
+
+    private static (string BaseTitle, string? VolumeIndex) SplitTitleIntoBaseAndVolume(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return (string.Empty, null);
+        var trimmed = text.Trim();
+
+        var m = TrailingBookVolumeRegex().Match(trimmed);
+        if (!m.Success)
+        {
+            return (trimmed, null);
+        }
+
+        var rawNum = new[] { m.Groups["v1"].Value, m.Groups["v2"].Value, m.Groups["v3"].Value, m.Groups["v4"].Value }
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+        if (string.IsNullOrEmpty(rawNum) ||
+            !float.TryParse(rawNum, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ||
+            parsed <= 0)
+        {
+            return (trimmed, null);
+        }
+
+        // Guard against 4-digit years if somehow matched
+        if (parsed >= 1900 && parsed <= 2099 && m.Groups["v4"].Success)
+        {
+            return (trimmed, null);
+        }
+
+        var baseTitle = m.Groups["base"].Value.TrimEnd(' ', '-', '_', '.', ',');
+        return (string.IsNullOrEmpty(baseTitle) ? trimmed : baseTitle, FormatSeriesIndex(parsed));
+    }
+
+    private static int ComputePrefixSimilarity(string normBase, string candidateNorm)
+    {
+        if (string.IsNullOrEmpty(normBase) || string.IsNullOrEmpty(candidateNorm)) return 0;
+        if (candidateNorm.StartsWith(normBase, StringComparison.OrdinalIgnoreCase) ||
+            normBase.StartsWith(candidateNorm, StringComparison.OrdinalIgnoreCase))
+        {
+            return 1000 + Math.Min(normBase.Length, candidateNorm.Length);
+        }
+
+        var max = Math.Min(normBase.Length, candidateNorm.Length);
+        var common = 0;
+        while (common < max && char.ToLowerInvariant(normBase[common]) == char.ToLowerInvariant(candidateNorm[common]))
+        {
+            common++;
+        }
+
+        return common >= 3 ? common : 0;
+    }
+
+    private static string? ResolveCleanTitleForRegroupedChapter(Chapter chapter, string epubPath,
+        string effectiveSeriesName, string effectiveVolIndex)
+    {
+        var currentTitle = !string.IsNullOrWhiteSpace(chapter.TitleName) ? chapter.TitleName.Trim() : chapter.Title?.Trim();
+        if (!string.IsNullOrEmpty(currentTitle) && !EpubEncodingHelper.ContainsReplacementChar(currentTitle))
+        {
+            return null;
+        }
+
+        var recovered = EpubEncodingHelper.TryExtractCleanOpfMetadata(epubPath);
+        if (recovered != null && !string.IsNullOrWhiteSpace(recovered.Title) &&
+            !EpubEncodingHelper.IsGarbledWithReplacementChars(recovered.Title))
+        {
+            return recovered.Title.Trim();
+        }
+
+        var fileDerived = EpubEncodingHelper.TryDeriveCleanTitleFromFilePath(epubPath);
+        if (!string.IsNullOrWhiteSpace(fileDerived) && !EpubEncodingHelper.IsGarbledWithReplacementChars(fileDerived))
+        {
+            return fileDerived;
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveSeriesName) && !EpubEncodingHelper.IsGarbledWithReplacementChars(effectiveSeriesName))
+        {
+            return !string.IsNullOrWhiteSpace(effectiveVolIndex)
+                ? $"{effectiveSeriesName} {effectiveVolIndex}"
+                : effectiveSeriesName;
+        }
+
+        return null;
     }
 
     private string ResolveBackupPath(Library library, MangaFile mangaFile)

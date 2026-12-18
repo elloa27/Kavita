@@ -31,7 +31,8 @@ public class ChapterController(
     IEventHub eventHub,
     IEntityNamingService namingService,
     ILogger<ChapterController> logger,
-    IEpubMetadataWriter? epubMetadataWriter = null)
+    IEpubMetadataWriter? epubMetadataWriter = null,
+    IEpubMetadataSettingsService? epubMetadataSettingsService = null)
     : BaseApiController
 {
 
@@ -83,9 +84,77 @@ public class ChapterController(
             return Ok(false);
         }
 
+        var trimmedSeries = dto.SeriesName?.Trim() ?? string.Empty;
+        if (!string.IsNullOrEmpty(trimmedSeries) && string.IsNullOrEmpty(trimmedSeries.ToNormalized()))
+        {
+            return BadRequest("시리즈 이름에 깨진 문자()나 기호만 사용할 수 없습니다. 한글·영문·숫자가 포함된 시리즈 이름을 입력해 주세요.");
+        }
+
         var regrouped = await epubMetadataWriter.ApplyChapterMetadataAndRegroupIfNeededAsync(
-            dto.ChapterId, dto.SeriesName, dto.VolumeIndex, ct);
+            dto.ChapterId, trimmedSeries, dto.VolumeIndex, ct);
         return Ok(regrouped);
+    }
+
+    /// <summary>
+    /// Enables EPUB direct metadata write-back for a Book library right from the edit modal
+    /// </summary>
+    [HttpPost("enable-epub-write")]
+    [Authorize(Policy = PolicyGroups.AdminPolicy)]
+    public async Task<ActionResult<bool>> EnableEpubWriteForLibrary(EnableLibraryEpubWriteDto dto)
+    {
+        var ct = HttpContext.RequestAborted;
+        if (epubMetadataSettingsService == null || dto.LibraryId <= 0)
+        {
+            return Ok(false);
+        }
+
+        var library = await unitOfWork.LibraryRepository.GetLibraryForIdAsync(dto.LibraryId, LibraryIncludes.None, ct);
+        if (library == null || library.Type != LibraryType.Book)
+        {
+            return BadRequest("책(Book) 유형 서재에서만 활성화할 수 있습니다.");
+        }
+
+        var (_, backupEnabled) = await epubMetadataSettingsService.GetLibrarySettingsAsync(library.Id, ct);
+        await epubMetadataSettingsService.UpdateLibrarySettingsAsync(library.Id, library.Type, true, backupEnabled, ct);
+        return Ok(true);
+    }
+
+    /// <summary>
+    /// Merges multiple Book series/standalone books into a single target EPUB series in one operation
+    /// </summary>
+    [HttpPost("batch-merge-series")]
+    [Authorize(Policy = PolicyGroups.AdminPolicy)]
+    public async Task<ActionResult<int>> BatchMergeSeries(BatchMergeSeriesDto dto)
+    {
+        var ct = HttpContext.RequestAborted;
+        if (epubMetadataWriter == null || dto.LibraryId <= 0 || dto.SeriesIds == null || dto.SeriesIds.Count == 0)
+        {
+            return BadRequest("합칠 도서를 하나 이상 선택해 주세요.");
+        }
+
+        var trimmedTarget = dto.TargetSeriesName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmedTarget) || string.IsNullOrEmpty(trimmedTarget.ToNormalized()))
+        {
+            return BadRequest("합칠 시리즈 이름에 깨진 문자()가 아닌 정상적인 한글·영문·숫자 제목을 입력해 주세요.");
+        }
+
+        var library = await unitOfWork.LibraryRepository.GetLibraryForIdAsync(dto.LibraryId, LibraryIncludes.None, ct);
+        if (library == null || library.Type != LibraryType.Book)
+        {
+            return BadRequest("책(Book) 유형 서재에서만 사용할 수 있습니다.");
+        }
+
+        if (epubMetadataSettingsService != null)
+        {
+            var (writeEnabled, backupEnabled) = await epubMetadataSettingsService.GetLibrarySettingsAsync(library.Id, ct);
+            if (!writeEnabled)
+            {
+                await epubMetadataSettingsService.UpdateLibrarySettingsAsync(library.Id, library.Type, true, backupEnabled, ct);
+            }
+        }
+
+        var updatedCount = await epubMetadataWriter.BatchMergeSeriesAsync(library.Id, trimmedTarget, dto.SeriesIds.ToList(), ct);
+        return Ok(updatedCount);
     }
 
     /// <summary>

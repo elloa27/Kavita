@@ -10,6 +10,7 @@ import {
   signal
 } from '@angular/core';
 import {NgbActiveModal, NgbCollapse} from '@ng-bootstrap/ng-bootstrap';
+import {FormsModule} from '@angular/forms';
 import {ToastrService} from '@openng/ngx-toastr';
 import {forkJoin, map, of, switchMap} from 'rxjs';
 import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
@@ -62,7 +63,7 @@ import {Genre} from "../../../_models/metadata/genre";
 import {AgeRatingDto} from "../../../_models/metadata/age-rating-dto";
 import {PublicationStatusDto} from "../../../_models/metadata/publication-status-dto";
 import {SeriesMetadata} from "../../../_models/metadata/series-metadata";
-import {LooseLeafOrDefaultNumber, SpecialVolumeNumber} from "../../../_models/chapter";
+import {LooseLeafOrDefaultNumber, SpecialVolumeNumber, LibrarySeriesCandidate} from "../../../_models/chapter";
 import {ChapterService} from "../../../_services/chapter.service";
 import {Language} from "../../../_models/metadata/language";
 import {Series} from "../../../_models/series";
@@ -113,6 +114,7 @@ const blacklist = [Action.Edit, Action.Info, Action.IncognitoRead, Action.Read, 
 @Component({
   selector: 'app-edit-series-modal',
   imports: [
+    FormsModule,
     TypeaheadComponent,
     CoverImageChooserComponent,
     EditSeriesRelationComponent,
@@ -221,6 +223,18 @@ export class EditSeriesModalComponent implements OnInit {
   protected readonly epubSeriesInfoLoaded = signal(false);
   protected readonly epubWriteEnabled = signal(false);
   protected readonly existingLibrarySeriesNames = signal<string[]>([]);
+  protected readonly librarySeriesCandidates = signal<LibrarySeriesCandidate[]>([]);
+  protected readonly showBatchMergePanel = signal(false);
+  protected readonly selectedMergeSeriesIds = signal<ReadonlySet<number>>(new Set());
+  protected readonly isEnablingEpubWrite = signal(false);
+  protected readonly isBatchMerging = signal(false);
+  protected readonly batchTargetSeriesName = signal('');
+  protected readonly batchFilterQuery = signal('');
+  protected readonly filteredMergeCandidates = computed(() => {
+    const q = this.batchFilterQuery().trim().toLowerCase();
+    const all = this.librarySeriesCandidates();
+    return q ? all.filter(c => c.name.toLowerCase().includes(q)) : all;
+  });
   protected readonly splitInProgressChapterId = signal<number | null>(null);
   private initialEpubSeriesName = '';
   private initialEpubVolumeIndex = '';
@@ -356,11 +370,14 @@ export class EditSeriesModalComponent implements OnInit {
             next: (info) => {
               this.epubWriteEnabled.set(info.writeMetadataEnabled);
               this.existingLibrarySeriesNames.set(info.existingLibrarySeriesNames ?? []);
+              this.librarySeriesCandidates.set(info.librarySeriesCandidates ?? []);
+              const cleanDefaultTarget = info.suggestedBaseSeriesName || (this.series().name.includes('\uFFFD') ? '' : this.series().name);
+              this.batchTargetSeriesName.set(cleanDefaultTarget);
               if (allChapters.length === 1) {
                 this.initialEpubSeriesName = (info.seriesName ?? '').trim();
                 this.initialEpubVolumeIndex = (info.volumeIndex ?? '').trim();
                 this.formGroup.epubSeriesName().value.set(info.seriesName ?? '');
-                this.formGroup.epubVolumeIndex().value.set(info.volumeIndex ?? '');
+                this.formGroup.epubVolumeIndex().value.set(info.volumeIndex || info.suggestedVolumeIndex || '');
               }
               this.epubSeriesInfoLoaded.set(true);
             },
@@ -502,6 +519,86 @@ export class EditSeriesModalComponent implements OnInit {
         this.splitInProgressChapterId.set(null);
       }
     });
+  }
+
+  enableEpubWriteNow() {
+    if (this.isEnablingEpubWrite()) return;
+    this.isEnablingEpubWrite.set(true);
+    this.chapterService.enableEpubWrite(this.series().libraryId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (ok) => {
+          this.isEnablingEpubWrite.set(false);
+          if (ok) {
+            this.epubWriteEnabled.set(true);
+            this.toastr.success(translate('edit-series-modal.epub-write-enabled-toast'));
+          }
+        },
+        error: () => {
+          this.isEnablingEpubWrite.set(false);
+        }
+      });
+  }
+
+  toggleBatchMergePanel() {
+    this.showBatchMergePanel.update(v => !v);
+  }
+
+  toggleCandidateSelection(seriesId: number) {
+    this.selectedMergeSeriesIds.update(prev => {
+      const next = new Set(prev);
+      if (!next.delete(seriesId)) {
+        next.add(seriesId);
+      }
+      return next;
+    });
+  }
+
+  selectAllFilteredCandidates() {
+    const visible = this.filteredMergeCandidates();
+    this.selectedMergeSeriesIds.update(prev => {
+      const next = new Set(prev);
+      for (const item of visible) {
+        next.add(item.seriesId);
+      }
+      return next;
+    });
+  }
+
+  clearSelectedCandidates() {
+    this.selectedMergeSeriesIds.set(new Set());
+  }
+
+  executeBatchMerge() {
+    if (this.isBatchMerging()) return;
+    const targetName = this.batchTargetSeriesName().trim();
+    if (!targetName) {
+      this.toastr.warning(translate('edit-series-modal.batch-merge-name-required'));
+      return;
+    }
+
+    const selected = Array.from(this.selectedMergeSeriesIds());
+    if (selected.length === 0) {
+      this.toastr.warning(translate('edit-series-modal.batch-merge-select-required'));
+      return;
+    }
+
+    const allIds = [this.series().id, ...selected];
+    this.isBatchMerging.set(true);
+    this.chapterService.batchMergeSeries(this.series().libraryId, targetName, allIds)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: () => {
+          this.isBatchMerging.set(false);
+          this.toastr.info(translate('edit-chapter-modal.epub-regroup-queued'));
+          this.modal.close(modalSaved(this.series(), false));
+        },
+        error: (err) => {
+          this.isBatchMerging.set(false);
+          const msg = typeof err?.error === 'string' && err.error ? err.error : translate('edit-series-modal.batch-merge-failed');
+          this.toastr.error(msg);
+        }
+      });
   }
 
 

@@ -47,6 +47,7 @@ public interface IEpubMetadataWriter
     Task<ChapterEpubSeriesInfoDto?> GetChapterEpubSeriesInfoAsync(int chapterId, CancellationToken ct = default);
     Task<bool> ApplyChapterMetadataAndRegroupIfNeededAsync(int chapterId, string? epubSeriesName, string? epubVolumeIndex, CancellationToken ct = default);
     Task<int?> MergeSeriesIntoExistingAsync(int sourceSeriesId, string targetSeriesName, CancellationToken ct = default);
+    Task<int> BatchMergeSeriesAsync(int libraryId, string targetSeriesName, IReadOnlyCollection<int> seriesIds, CancellationToken ct = default);
 
     Task<bool> WriteMetadataToFileAsync(string epubPath, EpubMetadataWriteRequest request,
         string? backupDestinationPath = null, CancellationToken ct = default);

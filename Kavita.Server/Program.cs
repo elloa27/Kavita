@@ -44,6 +44,7 @@ public class Program
 
     public static async Task Main(string[] args)
     {
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         Log.Logger = new LoggerConfiguration()
             .WriteTo.Console(new MessageTemplateTextFormatter(LogLevelOptions.OutputTemplate))

@@ -111,9 +111,18 @@ export interface Chapter extends IHasCast, IHasReadingTime, IHasCover, IHasProgr
   epubVolumeIndex?: string;
 }
 
+export interface LibrarySeriesCandidate {
+  seriesId: number;
+  name: string;
+  suggestedVolumeIndex: string;
+}
+
 export interface ChapterEpubSeriesInfo {
   writeMetadataEnabled: boolean;
   seriesName: string;
   volumeIndex: string;
+  suggestedBaseSeriesName: string;
+  suggestedVolumeIndex: string;
   existingLibrarySeriesNames: Array<string>;
+  librarySeriesCandidates: Array<LibrarySeriesCandidate>;
 }

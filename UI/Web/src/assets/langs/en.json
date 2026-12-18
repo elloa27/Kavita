@@ -3917,7 +3917,22 @@
         "epub-merge-series-tooltip": "Selecting an existing series name and saving merges all books in this series into it.",
         "epub-grouped-books-label": "Grouped Books (Split)",
         "epub-grouped-books-tooltip": "Split an individual volume out into a standalone book.",
-        "epub-split-book-btn": "Split Out"
+        "epub-split-book-btn": "Split Out",
+        "enable-epub-write-now-btn": "Enable Now",
+        "epub-write-enabled-toast": "Enabled EPUB metadata write-back and series grouping for this library.",
+        "batch-merge-title": "Batch Merge Other Books into One Series",
+        "batch-merge-subtitle": "Select multiple ungrouped volumes (including books with garbled titles) and merge them at once.",
+        "batch-merge-open-btn": "Select Books to Merge",
+        "batch-merge-hide-btn": "Hide",
+        "batch-merge-target-label": "Target Series Name",
+        "batch-merge-target-placeholder": "Enter clean series title",
+        "batch-merge-filter-placeholder": "Filter other books...",
+        "batch-merge-select-all": "Select Visible",
+        "batch-merge-clear-all": "Clear",
+        "batch-merge-submit-btn": "Merge {{count}} Items Together",
+        "batch-merge-name-required": "Please enter a target series name.",
+        "batch-merge-select-required": "Please select at least one other book to merge.",
+        "batch-merge-failed": "Failed to merge selected books."
     },
 
     "edit-chapter-modal": {

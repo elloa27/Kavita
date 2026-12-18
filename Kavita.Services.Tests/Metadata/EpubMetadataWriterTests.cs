@@ -887,6 +887,161 @@ public class EpubMetadataWriterTests(ITestOutputHelper testOutputHelper) : Abstr
         }
     }
 
+    [Fact]
+    public async Task LegacyCp949AndShiftJisOpf_RecoversCleanTitleAndWriter_WithoutReplacementChars()
+    {
+        var (unitOfWork, _, _) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            EpubEncodingHelper.EnsureRegistered();
+            var cp949Epub = Path.Join(tempDir, "mercedes_1.epub");
+            CreateSyntheticEpub(cp949Epub, "2.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+
+            // Overwrite OEBPS/content.opf with raw CP949 bytes while misdeclaring encoding="utf-8" (real-world broken EPUB pattern!)
+            var cp949OpfXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="bookid">
+              <metadata>
+                <dc:identifier id="bookid">urn:uuid:12345678-1234-1234-1234-1234567890ab</dc:identifier>
+                <dc:title>이지러진 달의 메르세데스 1</dc:title>
+                <dc:creator>호노오 아타마(염두)</dc:creator>
+                <dc:language>ko</dc:language>
+              </metadata>
+              <manifest>
+                <item id="chap1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+              </manifest>
+              <spine toc="ncx"><itemref idref="chap1"/></spine>
+            </package>
+            """;
+            using (var zip = ZipFile.Open(cp949Epub, ZipArchiveMode.Update))
+            {
+                zip.GetEntry("OEBPS/content.opf")!.Delete();
+                var entry = zip.CreateEntry("OEBPS/content.opf");
+                using var s = entry.Open();
+                var cp949Bytes = Encoding.GetEncoding(949).GetBytes(cp949OpfXml.Trim());
+                s.Write(cp949Bytes);
+            }
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var bookService = new BookService(Substitute.For<ILogger<BookService>>(), ds, Substitute.For<IMediaErrorService>(), unitOfWork);
+
+            var parsed = bookService.ParseInfo(cp949Epub);
+            Assert.NotNull(parsed);
+            Assert.Equal("이지러진 달의 메르세데스 1", parsed!.Title);
+            Assert.DoesNotContain('\uFFFD', parsed.Title);
+
+            var comicInfo = bookService.GetComicInfo(cp949Epub, out _);
+            Assert.NotNull(comicInfo);
+            Assert.Equal("이지러진 달의 메르세데스 1", comicInfo!.Title);
+            Assert.Equal("호노오 아타마(염두)", comicInfo.Writer);
+
+            // Writer must also rewrite legacy CP949 OPF into clean UTF-8 without throwing XmlException
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            Assert.True(await writer.WriteMetadataToFileAsync(cp949Epub, new EpubMetadataWriteRequest
+            {
+                SeriesName = "이지러진 달의 메르세데스",
+                VolumeIndex = "1",
+            }));
+
+            var afterWrite = bookService.ParseInfo(cp949Epub);
+            Assert.Equal("이지러진 달의 메르세데스", afterWrite!.Series);
+            Assert.Equal("1", afterWrite.Volumes);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task BatchMergeSeries_HealsGarbledTitles_ExtractsTrailingNumbers_AndMergesAllIntoOneSeries()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var tempDir = CreateScratchDirectory();
+        try
+        {
+            var libraryRoot = Path.Join(tempDir, "BookLib");
+            var fOther = Path.Join(libraryRoot, "OtherBook");
+            var f1 = Path.Join(libraryRoot, "\uFFFD\uFFFD_A");
+            var f3 = Path.Join(libraryRoot, "\uFFFD\uFFFD_B");
+            Directory.CreateDirectory(fOther);
+            Directory.CreateDirectory(f1);
+            Directory.CreateDirectory(f3);
+
+            var epubOther = Path.Join(fOther, "other.epub");
+            var epub1 = Path.Join(f1, "\uFFFD\uFFFD\uFFFD 1.epub");
+            var epub3 = Path.Join(f3, "\uFFFD\uFFFD\uFFFD 3.epub");
+            CreateSyntheticEpub(epubOther, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epub1, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+            CreateSyntheticEpub(epub3, "3.0", "OEBPS/content.opf", includeCover: false, includeCalibreExtras: false);
+
+            var fs = new FileSystem();
+            var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), fs);
+            var settingsService = new EpubMetadataSettingsService(unitOfWork);
+            var writer = new EpubMetadataWriter(unitOfWork, ds, settingsService,
+                Substitute.For<ICacheService>(), Substitute.For<ILogger<EpubMetadataWriter>>());
+
+            await writer.WriteMetadataToFileAsync(epubOther, new EpubMetadataWriteRequest { Title = "무관한 다른 소설" });
+            await writer.WriteMetadataToFileAsync(epub1, new EpubMetadataWriteRequest { Title = "\uFFFD\uFFFD\uFFFD\uFFFD 1" });
+            await writer.WriteMetadataToFileAsync(epub3, new EpubMetadataWriteRequest { Title = "\uFFFD\uFFFD\uFFFD\uFFFD 3" });
+            ScannerHelper.Backdate(libraryRoot, TimeSpan.FromMinutes(10));
+
+            var bookLibrary = new LibraryBuilder("NovelLibrary", LibraryType.Book)
+                .WithFolders([new FolderPath { Path = libraryRoot }])
+                .Build();
+            var admin = new AppUserBuilder("bookadmin", "bookadmin@kavita.com", Defaults.DefaultThemes[0])
+                .WithLibrary(bookLibrary)
+                .Build();
+            unitOfWork.UserRepository.Add(admin);
+            unitOfWork.LibraryRepository.Add(bookLibrary);
+            await unitOfWork.CommitAsync();
+            await settingsService.UpdateLibrarySettingsAsync(bookLibrary.Id, LibraryType.Book, true, false);
+
+            var scanner = CreateBookScannerService(unitOfWork, ds, fs, mapper);
+            await scanner.ScanLibrary(bookLibrary.Id);
+            context.ChangeTracker.Clear();
+
+            var brokenSeries = await context.Series
+                .Where(s => s.LibraryId == bookLibrary.Id && s.Name != "무관한 다른 소설")
+                .ToListAsync();
+            Assert.Equal(2, brokenSeries.Count);
+
+            var written = await writer.BatchMergeSeriesAsync(
+                bookLibrary.Id,
+                "이지러진 달의 메르세데스",
+                brokenSeries.Select(s => s.Id).ToList());
+            Assert.Equal(2, written);
+
+            context.ChangeTracker.Clear();
+            await scanner.ScanLibrary(bookLibrary.Id, forceUpdate: false);
+            context.ChangeTracker.Clear();
+
+            var finalSeries = await context.Series
+                .AsNoTracking()
+                .Include(s => s.Volumes).ThenInclude(v => v.Chapters)
+                .Where(s => s.LibraryId == bookLibrary.Id)
+                .ToListAsync();
+
+            Assert.Equal(2, finalSeries.Count);
+            Assert.Contains(finalSeries, s => s.Name == "무관한 다른 소설");
+
+            var merged = Assert.Single(finalSeries, s => s.Name == "이지러진 달의 메르세데스");
+            Assert.Equal(["1", "3"], merged.Volumes.OrderBy(v => v.MinNumber).Select(v => v.Name).ToArray());
+            var allChapterTitles = merged.Volumes.OrderBy(v => v.MinNumber).SelectMany(v => v.Chapters).Select(c => c.TitleName).ToArray();
+            Assert.Equal(["이지러진 달의 메르세데스 1", "이지러진 달의 메르세데스 3"], allChapterTitles);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
     private static ScannerService CreateBookScannerService(IUnitOfWork unitOfWork, DirectoryService ds, IFileSystem fs, IMapper mapper)
     {
         var eventHub = Substitute.For<IEventHub>();

@@ -13,8 +13,13 @@
     @if (series()) {
       <ng-template [appEditTab]="Tabs.General">
         @if (libraryType() === LibraryType.Book && accountService.hasAdminRole() && epubSeriesInfoLoaded() && !epubWriteEnabled()) {
-          <div class="alert alert-info py-2 small mb-3" role="alert">
-            {{t('epub-write-disabled-hint')}}
+          <div class="alert alert-info py-2 small mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2" role="alert">
+            <span>{{t('epub-write-disabled-hint')}}</span>
+            <button type="button" class="btn btn-sm btn-primary flex-shrink-0"
+                    [disabled]="isEnablingEpubWrite()"
+                    (click)="enableEpubWriteNow()">
+              {{t('enable-epub-write-now-btn')}}
+            </button>
           </div>
         }
 
@@ -93,6 +98,86 @@
                     </div>
                   </ng-template>
                 </app-setting-item>
+              </div>
+            </div>
+          }
+
+          @if (librarySeriesCandidates().length > 0) {
+            <div class="row">
+              <div class="mb-3" style="width: 100%">
+                <div class="border rounded p-2">
+                  <div class="d-flex justify-content-between align-items-center">
+                    <div>
+                      <div class="fw-semibold small">{{t('batch-merge-title')}}</div>
+                      <div class="text-muted small">{{t('batch-merge-subtitle')}}</div>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline-primary flex-shrink-0" (click)="toggleBatchMergePanel()">
+                      {{showBatchMergePanel() ? t('batch-merge-hide-btn') : t('batch-merge-open-btn')}}
+                    </button>
+                  </div>
+
+                  @if (showBatchMergePanel()) {
+                    <div class="mt-3 pt-2 border-top">
+                      <div class="mb-2">
+                        <label class="form-label small fw-semibold mb-1">{{t('batch-merge-target-label')}}</label>
+                        <input type="text" class="form-control form-control-sm"
+                               list="series-modal-epub-series-list"
+                               [ngModel]="batchTargetSeriesName()"
+                               (ngModelChange)="batchTargetSeriesName.set($event)"
+                               [ngModelOptions]="{standalone: true}"
+                               [placeholder]="t('batch-merge-target-placeholder')">
+                      </div>
+
+                      <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                        <input type="text" class="form-control form-control-sm flex-grow-1"
+                               [ngModel]="batchFilterQuery()"
+                               (ngModelChange)="batchFilterQuery.set($event)"
+                               [ngModelOptions]="{standalone: true}"
+                               [placeholder]="t('batch-merge-filter-placeholder')">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" (click)="selectAllFilteredCandidates()">
+                          {{t('batch-merge-select-all')}}
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" (click)="clearSelectedCandidates()">
+                          {{t('batch-merge-clear-all')}}
+                        </button>
+                      </div>
+
+                      <div class="border rounded p-2 mb-2" style="max-height: 220px; overflow-y: auto;">
+                        @let candidates = filteredMergeCandidates();
+                        @if (candidates.length === 0) {
+                          <div class="small text-muted text-center py-2">{{t('no-data')}}</div>
+                        } @else {
+                          @for (cand of candidates; track cand.seriesId) {
+                            <div class="form-check py-1">
+                              <input class="form-check-input" type="checkbox"
+                                     [id]="'merge_cand_' + cand.seriesId"
+                                     [checked]="selectedMergeSeriesIds().has(cand.seriesId)"
+                                     (change)="toggleCandidateSelection(cand.seriesId)">
+                              <label class="form-check-label small d-flex justify-content-between align-items-center"
+                                     [for]="'merge_cand_' + cand.seriesId">
+                                <span class="text-break me-2">{{cand.name}}</span>
+                                @if (cand.suggestedVolumeIndex) {
+                                  <span class="badge text-bg-secondary flex-shrink-0">{{cand.suggestedVolumeIndex}}권</span>
+                                }
+                              </label>
+                            </div>
+                          }
+                        }
+                      </div>
+
+                      <div class="d-flex justify-content-end">
+                        <button type="button" class="btn btn-sm btn-primary"
+                                [disabled]="isBatchMerging() || selectedMergeSeriesIds().size === 0"
+                                (click)="executeBatchMerge()">
+                          @if (isBatchMerging()) {
+                            <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                          }
+                          {{t('batch-merge-submit-btn', {count: selectedMergeSeriesIds().size + 1})}}
+                        </button>
+                      </div>
+                    </div>
+                  }
+                </div>
               </div>
             </div>
           }

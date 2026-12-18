@@ -25,6 +25,18 @@ export class ChapterService {
     return this.httpClient.post<boolean>(this.baseUrl + 'chapter/update-epub-series', {chapterId, seriesName, volumeIndex});
   }
 
+  enableEpubWrite(libraryId: number) {
+    return this.httpClient.post<boolean>(this.baseUrl + 'chapter/enable-epub-write', {libraryId});
+  }
+
+  batchMergeSeries(libraryId: number, targetSeriesName: string, seriesIds: number[]) {
+    return this.httpClient.post<number>(this.baseUrl + 'chapter/batch-merge-series', {
+      libraryId,
+      targetSeriesName,
+      seriesIds
+    });
+  }
+
   deleteChapter(chapterId: number) {
     return this.httpClient.delete<boolean>(this.baseUrl + 'chapter?chapterId=' + chapterId);
   }

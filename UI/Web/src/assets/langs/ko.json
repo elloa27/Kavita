@@ -1683,7 +1683,22 @@
         "epub-merge-series-tooltip": "기존 시리즈 이름을 선택해 저장하면 이 시리즈의 모든 도서가 해당 시리즈로 병합됩니다.",
         "epub-grouped-books-label": "포함된 도서 (시리즈 분리)",
         "epub-grouped-books-tooltip": "개별 도서를 단독 도서로 즉시 분리할 수 있습니다.",
-        "epub-split-book-btn": "단독 분리"
+        "epub-split-book-btn": "단독 분리",
+        "enable-epub-write-now-btn": "지금 켜기",
+        "epub-write-enabled-toast": "이 서재의 EPUB 시리즈 묶기·메타데이터 기록을 활성화했습니다.",
+        "batch-merge-title": "다른 책들과 한꺼번에 시리즈로 합치기",
+        "batch-merge-subtitle": "낱권으로 흩어진 여러 권(또는 깨진 제목 도서)을 체크해 한 번에 하나의 시리즈로 묶습니다.",
+        "batch-merge-open-btn": "책 선택해 합치기",
+        "batch-merge-hide-btn": "접기",
+        "batch-merge-target-label": "합칠 시리즈 이름",
+        "batch-merge-target-placeholder": "묶을 정상 시리즈 제목 입력 (예: 이지러진 달의 메르세데스)",
+        "batch-merge-filter-placeholder": "합칠 다른 책 제목 검색...",
+        "batch-merge-select-all": "목록 전체 선택",
+        "batch-merge-clear-all": "선택 해제",
+        "batch-merge-submit-btn": "이 책 포함 {{count}}개 항목 합치기",
+        "batch-merge-name-required": "합칠 시리즈 이름을 입력해 주세요.",
+        "batch-merge-select-required": "함께 합칠 다른 도서를 하나 이상 선택해 주세요.",
+        "batch-merge-failed": "시리즈 일괄 병합에 실패했습니다."
     },
     "edit-chapter-modal": {
         "title": "편집",

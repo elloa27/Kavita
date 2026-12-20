@@ -188,6 +188,38 @@ public enum ServerSettingKey
     [Description("FirstInstallVersion")]
     FirstInstallVersion = 39,
     /// <summary>
+    /// JSON array of Book library IDs where metadata edits are written back into epub OPF files
+    /// </summary>
+    [Description("EpubMetadataWriteLibraryIds")]
+    EpubMetadataWriteLibraryIds = 1000,
+    /// <summary>
+    /// JSON array of Book library IDs where original epub files are backed up before writing metadata
+    /// </summary>
+    [Description("EpubMetadataBackupLibraryIds")]
+    EpubMetadataBackupLibraryIds = 1001,
+    /// <summary>
+    /// National Library of Korea (seoji.nl.go.kr) ISBN Open API cert_key for missing/new eBook release tracking
+    /// </summary>
+    [Description("NlkApiKey")]
+    [ExportScrub(ExportScrubKind.Random)]
+    NlkApiKey = 1002,
+    /// <summary>
+    /// Whether NLK ISBN release tracking should also include paper books instead of eBooks only (ebook_yn=Y)
+    /// </summary>
+    [Description("NlkIncludePaperBooks")]
+    NlkIncludePaperBooks = 1003,
+    /// <summary>
+    /// JSON array of subscribed external RSS/Atom feed configs for new release and event matching
+    /// </summary>
+    [Description("ExternalReleaseRssFeeds")]
+    [ExportScrub(ExportScrubKind.FreeText)]
+    ExternalReleaseRssFeeds = 1004,
+    /// <summary>
+    /// JSON map of seriesId to custom search keyword override for NLK release lookup
+    /// </summary>
+    [Description("SeriesReleaseQueryOverrides")]
+    SeriesReleaseQueryOverrides = 1005,
+    /// <summary>
     /// A Json object of type <see cref="Kavita.Models.DTOs.Settings.OidcConfigDto"/>
     /// </summary>
     [Description("OidcConfiguration")]
@@ -225,35 +257,8 @@ public enum ServerSettingKey
     [Description("TaskCompositeCovers")]
     TaskCompositeCovers = 46,
     /// <summary>
-    /// JSON array of Book library IDs where metadata edits are written back into epub OPF files
+    /// The server-wide default kobo optimization steps (image steps) and a special flag that bars any changes
     /// </summary>
-    [Description("EpubMetadataWriteLibraryIds")]
-    EpubMetadataWriteLibraryIds = 1000,
-    /// <summary>
-    /// JSON array of Book library IDs where original epub files are backed up before writing metadata
-    /// </summary>
-    [Description("EpubMetadataBackupLibraryIds")]
-    EpubMetadataBackupLibraryIds = 1001,
-    /// <summary>
-    /// National Library of Korea (seoji.nl.go.kr) ISBN Open API cert_key for missing/new eBook release tracking
-    /// </summary>
-    [Description("NlkApiKey")]
-    [ExportScrub(ExportScrubKind.Random)]
-    NlkApiKey = 1002,
-    /// <summary>
-    /// Whether NLK ISBN release tracking should also include paper books instead of eBooks only (ebook_yn=Y)
-    /// </summary>
-    [Description("NlkIncludePaperBooks")]
-    NlkIncludePaperBooks = 1003,
-    /// <summary>
-    /// JSON array of subscribed external RSS/Atom feed configs for new release and event matching
-    /// </summary>
-    [Description("ExternalReleaseRssFeeds")]
-    [ExportScrub(ExportScrubKind.FreeText)]
-    ExternalReleaseRssFeeds = 1004,
-    /// <summary>
-    /// JSON map of seriesId to custom search keyword override for NLK release lookup
-    /// </summary>
-    [Description("SeriesReleaseQueryOverrides")]
-    SeriesReleaseQueryOverrides = 1005,
+    [Description("DefaultKoboOptimizations")]
+    DefaultKoboOptimizations = 47,
 }

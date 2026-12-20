@@ -147,7 +147,7 @@ export class EditChapterModalComponent implements OnInit {
   libraryId = input.required<number>();
   seriesId = input.required<number>();
 
-  protected readonly activeId = signal(Tabs.General);
+  protected activeId = signal(Tabs.General);
   protected readonly epubSeriesInfoLoaded = signal(false);
   protected readonly epubWriteEnabled = signal(false);
   protected readonly existingLibrarySeriesNames = signal<string[]>([]);

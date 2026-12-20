@@ -10,14 +10,17 @@ using System.Threading.Tasks;
 using Kavita.API.Database;
 using Kavita.API.Repositories;
 using Kavita.API.Services;
+using Kavita.API.Services.Kobo;
 using Kavita.Common;
 using Kavita.Common.EnvironmentInfo;
 using Kavita.Models;
 using Kavita.Models.Constants;
 using Kavita.Models.DTOs.KavitaPlus.Scrobble;
+using Kavita.Models.DTOs.Kobo;
 using Kavita.Models.DTOs.Settings;
 using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
+using Kavita.Models.Entities.Kobo;
 using Kavita.Models.Entities.MetadataMatching;
 using Kavita.Models.Entities.User;
 using Microsoft.AspNetCore.Identity;
@@ -210,17 +213,18 @@ public static class Seed
                 new() {Key = ServerSettingKey.EmailEnableSsl, Value = "true"},
                 new() {Key = ServerSettingKey.EmailSizeLimit, Value = 26_214_400 + string.Empty},
                 new() {Key = ServerSettingKey.EmailCustomizedTemplates, Value = "false"},
-                new() {Key = ServerSettingKey.FirstInstallVersion, Value = BuildInfo.Version.ToString()},
-                new() {Key = ServerSettingKey.FirstInstallDate, Value = DateTime.UtcNow.ToString(CultureInfo.InvariantCulture)},
-                new() {Key = ServerSettingKey.StatsApiHits, Value = "0"},
-                new() {Key = ServerSettingKey.EnableKobo, Value = "true"},
-                new() {Key = ServerSettingKey.EnableKepubify, Value = "true"},
                 new() {Key = ServerSettingKey.EpubMetadataWriteLibraryIds, Value = "[]"},
                 new() {Key = ServerSettingKey.EpubMetadataBackupLibraryIds, Value = "[]"},
                 new() {Key = ServerSettingKey.NlkApiKey, Value = string.Empty},
                 new() {Key = ServerSettingKey.NlkIncludePaperBooks, Value = "false"},
                 new() {Key = ServerSettingKey.ExternalReleaseRssFeeds, Value = "[]"},
                 new() {Key = ServerSettingKey.SeriesReleaseQueryOverrides, Value = "{}"},
+                new() {Key = ServerSettingKey.FirstInstallVersion, Value = BuildInfo.Version.ToString()},
+                new() {Key = ServerSettingKey.FirstInstallDate, Value = DateTime.UtcNow.ToString(CultureInfo.InvariantCulture)},
+                new() {Key = ServerSettingKey.StatsApiHits, Value = "0"},
+                new() {Key = ServerSettingKey.EnableKobo, Value = "true"},
+                new() {Key = ServerSettingKey.EnableKepubify, Value = "true"},
+                new() {Key = ServerSettingKey.DefaultKoboOptimizations, Value = JsonSerializer.Serialize(new KoboServerDefaultsDto())},
             }.ToArray()
         ];
         Defaults.DefaultSettings = defaultSettings;

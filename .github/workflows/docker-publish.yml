@@ -5,6 +5,12 @@ on:
     branches:
       - develop
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      git_sha:
+        description: "Exact commit SHA to build and publish"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -22,6 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.git_sha || github.sha }}
           fetch-depth: 1
 
       - name: Setup Node.js
@@ -111,7 +118,7 @@ jobs:
           outputs: type=image,push=true,oci-mediatypes=false
           tags: |
             ghcr.io/${{ steps.owner.outputs.name }}/kavita:latest
-            ghcr.io/${{ steps.owner.outputs.name }}/kavita:sha-${{ github.sha }}
+            ghcr.io/${{ steps.owner.outputs.name }}/kavita:sha-${{ inputs.git_sha || github.sha }}
 
       - name: Verify Unraid Docker v2 Manifest Compatibility
         run: |

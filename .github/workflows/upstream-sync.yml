@@ -1,0 +1,174 @@
+name: Sync Upstream Kavita Release
+
+on:
+  schedule:
+    # Daily at 18:15 UTC (03:15 KST)
+    - cron: "15 18 * * *"
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Optional upstream tag or branch to sync (leave empty for latest official GitHub Release)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+
+jobs:
+  sync-upstream:
+    name: Check & Merge Upstream Release
+    runs-on: ubuntu-latest
+    outputs:
+      merged: ${{ steps.push_merge.outputs.merged }}
+      merged_sha: ${{ steps.push_merge.outputs.merged_sha }}
+      target_label: ${{ steps.check.outputs.target_label }}
+    steps:
+      - name: Checkout fork develop branch (full history)
+        uses: actions/checkout@v5
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Check upstream Kareadita/Kavita for new official release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/Kareadita/Kavita.git
+          git fetch upstream --tags --prune
+
+          if [ -n "${INPUT_REF}" ]; then
+            TARGET_LABEL="${INPUT_REF}"
+            if git rev-parse --verify --quiet "refs/tags/${INPUT_REF}^{commit}" >/dev/null; then
+              TARGET_SHA=$(git rev-parse "refs/tags/${INPUT_REF}^{commit}")
+            elif git rev-parse --verify --quiet "refs/remotes/upstream/${INPUT_REF}^{commit}" >/dev/null; then
+              TARGET_SHA=$(git rev-parse "refs/remotes/upstream/${INPUT_REF}^{commit}")
+            else
+              echo "Could not resolve upstream target '${INPUT_REF}'" >&2
+              exit 1
+            fi
+          else
+            LATEST_TAG=$(gh api repos/Kareadita/Kavita/releases/latest --jq '.tag_name')
+            if [ -z "${LATEST_TAG}" ] || [ "${LATEST_TAG}" = "null" ]; then
+              echo "No upstream release tag found."
+              echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TARGET_LABEL="${LATEST_TAG}"
+            TARGET_SHA=$(git rev-parse "refs/tags/${LATEST_TAG}^{commit}")
+          fi
+
+          echo "target_label=${TARGET_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "${TARGET_SHA}" HEAD; then
+            echo "Already up to date with upstream ${TARGET_LABEL} (${TARGET_SHA})."
+            echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream target detected: ${TARGET_LABEL} (${TARGET_SHA}). Proceeding with merge & verification."
+            echo "needs_merge=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attempt Git Merge of Upstream Target
+        id: merge_attempt
+        if: steps.check.outputs.needs_merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_LABEL: ${{ steps.check.outputs.target_label }}
+          TARGET_SHA: ${{ steps.check.outputs.target_sha }}
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge --no-edit -m "chore(sync): merge upstream Kareadita/Kavita ${TARGET_LABEL}" "${TARGET_SHA}"; then
+            echo "merge_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge_ok=false" >> "$GITHUB_OUTPUT"
+            CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- `/;s/$/`/')
+            git merge --abort || true
+
+            TITLE="[Upstream Sync] 원본 Kavita ${TARGET_LABEL} 자동 병합 충돌 알림"
+            EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')
+            BODY=$(printf "원본 **Kareadita/Kavita \`%s\`** (\`%s\`) 릴리스를 자동 병합하는 중 아래 파일에서 코드 충돌이 발생해 기존 이미지를 보호하기 위해 배포를 보류했습니다.\n\n### 충돌 파일 목록\n%s\n\n> 에이전트에게 **\"원본 최신 릴리스 충돌 해결해줘\"** 라고 요청하시면 바로 병합·배포할 수 있습니다." "${TARGET_LABEL}" "${TARGET_SHA}" "${CONFLICTS}")
+
+            if [ -z "${EXISTING}" ]; then
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+            else
+              gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+            fi
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        if: steps.merge_attempt.outputs.merge_ok == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Setup .NET SDK
+        if: steps.merge_attempt.outputs.merge_ok == 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Verify Angular Web UI & Backend Build + Custom Tests
+        id: verify
+        if: steps.merge_attempt.outputs.merge_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_LABEL: ${{ steps.check.outputs.target_label }}
+          TARGET_SHA: ${{ steps.check.outputs.target_sha }}
+        run: |
+          set -uo pipefail
+          (
+            set -e
+            cd UI/Web
+            npm install --legacy-peer-deps --no-audit --no-fund
+            npm run prod
+            cd ../..
+            dotnet restore Kavita.sln
+            dotnet build Kavita.Server/Kavita.Server.csproj -c Release --no-restore
+            dotnet test Kavita.Services.Tests/Kavita.Services.Tests.csproj --no-restore -c Release \
+              --filter "FullyQualifiedName~EpubMetadata|FullyQualifiedName~WordCount|FullyQualifiedName~ReleaseTracker|FullyQualifiedName~BookServiceTests|FullyQualifiedName~ExportScrubCatalogTests"
+          )
+          STATUS=$?
+          if [ $STATUS -ne 0 ]; then
+            TITLE="[Upstream Sync] 원본 Kavita ${TARGET_LABEL} 빌드/테스트 검증 실패 알림"
+            EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')
+            BODY=$(printf "원본 **Kareadita/Kavita \`%s\`** (\`%s\`) 릴리스의 Git 병합은 성공했으나 빌드 또는 단위 테스트 검증이 실패하여 기존 도커 이미지를 보호하기 위해 푸시를 중단했습니다.\n\n실행 로그: %s/%s/actions/runs/%s" "${TARGET_LABEL}" "${TARGET_SHA}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
+            if [ -z "${EXISTING}" ]; then
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+            fi
+            exit $STATUS
+          fi
+
+      - name: Push Verified Merge Commit to develop
+        id: push_merge
+        if: steps.merge_attempt.outputs.merge_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:develop
+          MERGED_SHA=$(git rev-parse HEAD)
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "merged_sha=${MERGED_SHA}" >> "$GITHUB_OUTPUT"
+
+          # Auto-close any previously opened [Upstream Sync] alert issues
+          OPEN_ISSUES=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "[Upstream Sync] in:title" --json number --jq '.[].number')
+          for NUM in ${OPEN_ISSUES}; do
+            gh issue close "${NUM}" --repo "${GITHUB_REPOSITORY}" --comment "원본 최신 릴리스 병합 및 검증이 완료되어 이슈를 자동으로 닫습니다 (${MERGED_SHA})." || true
+          done
+
+  publish-docker:
+    name: Publish Merged Release to GHCR
+    needs: sync-upstream
+    if: needs.sync-upstream.outputs.merged == 'true'
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      git_sha: ${{ needs.sync-upstream.outputs.merged_sha }}

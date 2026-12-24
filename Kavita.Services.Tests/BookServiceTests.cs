@@ -56,6 +56,18 @@ public class BookServiceTests
         }
     }
 
+    [Theory]
+    [InlineData("body p { margin-bottom: 1em !important; }", ".book-content p{")]
+    [InlineData("body p, body li { margin-bottom: 1em; }", ".book-content p,.book-content li{")]
+    [InlineData("p.gfont { margin-bottom: 0.2em; }", ".book-content p.gfont{")]
+    public async Task ScopeStyles_BodySelector_IsNotScopedTwice(string css, string expectedSelector)
+    {
+        var scoped = await _bookService.ScopeStyles(css, "//localhost/api/", string.Empty, null!);
+
+        Assert.Contains(expectedSelector, scoped);
+        Assert.DoesNotContain(".book-content .book-content", scoped);
+    }
+
     [Fact]
     public void BrokenEpub_ThrowsWithoutReporting()
     {

@@ -259,9 +259,12 @@ public partial class BookService(
             {
                 styleRule.Text = styleRule.Text.Replace(styleRule.SelectorText,
                     string.Join(", ",
-                        styleRule.Selector.Text.Split(",").Select(s => $"{CssScopeClass} " + s)));
+                        styleRule.Selector.Text.Split(",").Select(s => IsAlreadyScoped(s) ? s.Trim() : $"{CssScopeClass} " + s)));
                 continue;
             }
+            // "body p" was already rewritten to ".book-content p" above; scoping it again would produce
+            // ".book-content .book-content p", which matches nothing as there is only one .book-content element
+            if (IsAlreadyScoped(styleRule.Selector.Text)) continue;
             styleRule.Text = $"{CssScopeClass} " + styleRule.Text;
         }
 
@@ -275,6 +278,20 @@ public partial class BookService(
         }
 
         return RemoveWhiteSpaceFromStylesheets($"{CssScopeClass} {styleContent}");
+    }
+
+    /// <summary>
+    /// If the selector already starts with the scope class (ie it started with body in the epub's css)
+    /// </summary>
+    private static bool IsAlreadyScoped(string selector)
+    {
+        var trimmed = selector.TrimStart();
+        if (!trimmed.StartsWith(CssScopeClass, StringComparison.Ordinal)) return false;
+        if (trimmed.Length == CssScopeClass.Length) return true;
+
+        // Don't treat a different class that merely shares the prefix (.book-content-foo) as scoped
+        var next = trimmed[CssScopeClass.Length];
+        return !(char.IsLetterOrDigit(next) || next == '-' || next == '_');
     }
 
     private static void EscapeCssImportReferences(ref string stylesheetHtml, string apiBase, string prepend)

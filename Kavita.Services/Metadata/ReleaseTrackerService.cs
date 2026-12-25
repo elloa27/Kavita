@@ -52,6 +52,16 @@ public partial class ReleaseTrackerService(
     [GeneratedRegex(@"^\s*제?\s*(\d+(?:\.\d+)?)\s*(?:권|편|화|호)?\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex PureVolumeFieldRegex();
 
+    [GeneratedRegex(@"[,;:/|&·ㆍ()\[\]<>]")]
+    private static partial Regex AuthorSeparatorRegex();
+
+    /// <summary>Role words that stand alone or trail a name, e.g. "지은이: 홍길동", "홍길동 지음"</summary>
+    [GeneratedRegex(@"(?:^|\s+)(?:지은이|지음|글쓴이|글\s*그림|글|그림|그린이|저자|저|원작자|원작|작가|만화|삽화|일러스트|옮긴이|옮김|번역|역자|역|외)\s*$")]
+    private static partial Regex AuthorRoleRegex();
+
+    [GeneratedRegex(@"주식회사|\(주\)|㈜|\(?도서출판\)?")]
+    private static partial Regex PublisherNoiseRegex();
+
     [GeneratedRegex(@"<[^>]+>")]
     private static partial Regex HtmlTagRegex();
 
@@ -230,6 +240,9 @@ public partial class ReleaseTrackerService(
         var seriesList = await unitOfWork.DataContext.Series
             .AsNoTracking()
             .Include(s => s.Library)
+            .Include(s => s.Metadata)
+                .ThenInclude(m => m.People)
+                .ThenInclude(p => p.Person)
             .Include(s => s.Volumes)
                 .ThenInclude(v => v.Chapters)
             .Where(s => accessibleLibraryIds.Contains(s.LibraryId))
@@ -381,7 +394,12 @@ public partial class ReleaseTrackerService(
 
         var (docs, error) = await FetchNlkDocsCachedAsync(apiKey, effectiveQuery, includePaperBooks, forceRefresh, ct);
         var todayKst = DateTime.UtcNow.AddHours(9).Date;
-        var compared = CompareNlkDocsWithOwnedVolumes(effectiveQuery, docs, owned, todayKst);
+        var (sameWorkDocs, ambiguityMessage) = FilterDocsToSameWork(effectiveQuery, docs,
+            GetPeopleNames(series, PersonRole.Writer, PersonRole.Penciller),
+            GetPeopleNames(series, PersonRole.Publisher));
+        error ??= ambiguityMessage;
+        var isCompleted = series.Metadata?.PublicationStatus == PublicationStatus.Completed;
+        var compared = CompareNlkDocsWithOwnedVolumes(effectiveQuery, sameWorkDocs, owned, todayKst, isCompleted);
 
         return new SeriesReleaseCheckDto
         {
@@ -501,7 +519,8 @@ public partial class ReleaseTrackerService(
         string searchQuery,
         IReadOnlyList<NlkRawDoc> docs,
         OwnedVolumeSnapshot owned,
-        DateTime todayKst)
+        DateTime todayKst,
+        bool isCompleted = false)
     {
         var normalizedQuery = NormalizeBaseTitle(searchQuery);
         if (string.IsNullOrEmpty(normalizedQuery) || docs.Count == 0)
@@ -583,6 +602,12 @@ public partial class ReleaseTrackerService(
                      .ThenBy(v => v.VolumeNumber ?? float.MaxValue)
                      .ThenBy(v => v.VolumeLabel, StringComparer.Ordinal))
         {
+            // A completed series has no further volumes: higher numbers are a re-split edition or another work
+            if (isCompleted && !c.IsSideStory && owned.MaxNumber > 0 && c.VolumeNumber > owned.MaxNumber)
+            {
+                continue;
+            }
+
             if (!c.IsSideStory && c.VolumeNumber is { } num && num > latestVol)
             {
                 latestVol = num;
@@ -633,6 +658,88 @@ public partial class ReleaseTrackerService(
         }
 
         return (items, latestVol);
+    }
+
+    /// <summary>
+    /// Different works often share a title. Keeps only the documents that belong to the owned work, by author first
+    /// and publisher second. When several works remain and none can be tied to the series, returns no documents and a message.
+    /// </summary>
+    public static (List<NlkRawDoc> Docs, string? AmbiguityMessage) FilterDocsToSameWork(
+        string searchQuery,
+        IReadOnlyList<NlkRawDoc> docs,
+        IReadOnlyCollection<string> ownedAuthors,
+        IReadOnlyCollection<string> ownedPublishers)
+    {
+        var normalizedQuery = NormalizeBaseTitle(searchQuery);
+        if (string.IsNullOrEmpty(normalizedQuery)) return ([], null);
+
+        var entries = docs
+            .Where(d => DoesDocMatchSeriesTitle(normalizedQuery,
+                LeadingCategoryTagRegex().Replace(d.Title ?? string.Empty, string.Empty).Trim(), d.SeriesTitle))
+            .Select(d => (Doc: d, Authors: ExtractAuthorNames(d.Author), Publisher: NormalizePublisher(d.Publisher)))
+            .ToList();
+
+        // Every group is one work: documents connected through at least one shared author name
+        var groups = new List<(HashSet<string> Authors, HashSet<string> Publishers)>();
+        foreach (var entry in entries.Where(e => e.Authors.Count > 0))
+        {
+            var authors = new HashSet<string>(entry.Authors);
+            var publishers = new HashSet<string> { entry.Publisher };
+            foreach (var linked in groups.Where(g => g.Authors.Overlaps(entry.Authors)).ToList())
+            {
+                authors.UnionWith(linked.Authors);
+                publishers.UnionWith(linked.Publishers);
+                groups.Remove(linked);
+            }
+
+            groups.Add((authors, publishers));
+        }
+
+        var wantedAuthors = ownedAuthors.SelectMany(ExtractAuthorNames).ToHashSet();
+        var selected = groups.Where(g => g.Authors.Overlaps(wantedAuthors)).ToList();
+
+        if (selected.Count == 0)
+        {
+            // Nothing to tell apart, e.g. one work whose author is spelled differently in the library
+            if (groups.Count <= 1) return (entries.Select(e => e.Doc).ToList(), null);
+
+            var wantedPublishers = ownedPublishers.Select(NormalizePublisher).Where(p => p.Length > 0).ToHashSet();
+            selected = groups.Where(g => g.Publishers.Overlaps(wantedPublishers)).ToList();
+            if (selected.Count != 1)
+            {
+                return ([], $"제목이 같은 다른 작품이 {groups.Count}개 있어 구분할 수 없습니다. 시리즈 메타데이터에 작가를 입력해 주세요.");
+            }
+        }
+
+        var otherPublishers = groups.Except(selected).SelectMany(g => g.Publishers).ToHashSet();
+        var kept = entries
+            .Where(e => e.Authors.Count > 0
+                ? selected.Any(g => g.Authors.Overlaps(e.Authors))
+                : selected.Any(g => g.Publishers.Contains(e.Publisher)) && !otherPublishers.Contains(e.Publisher))
+            .Select(e => e.Doc)
+            .ToList();
+        return (kept, null);
+    }
+
+    private static List<string> GetPeopleNames(Series series, params PersonRole[] roles)
+    {
+        return series.Metadata?.People?
+            .Where(p => roles.Contains(p.Role) && !string.IsNullOrWhiteSpace(p.Person?.Name))
+            .Select(p => p.Person.Name)
+            .ToList() ?? [];
+    }
+
+    private static HashSet<string> ExtractAuthorNames(string? raw)
+    {
+        return AuthorSeparatorRegex().Split(raw ?? string.Empty)
+            .Select(part => NormalizeBaseTitle(AuthorRoleRegex().Replace(part.Trim(), string.Empty)))
+            .Where(name => name.Length > 0 && name is not ("미상" or "작자미상" or "저자미상" or "편집부"))
+            .ToHashSet();
+    }
+
+    private static string NormalizePublisher(string? raw)
+    {
+        return NormalizeBaseTitle(PublisherNoiseRegex().Replace(raw ?? string.Empty, string.Empty));
     }
 
     public static List<RawSyndicationItem> ParseSyndicationXml(string xml)
@@ -1061,6 +1168,9 @@ public partial class ReleaseTrackerService(
         return await unitOfWork.DataContext.Series
             .AsNoTracking()
             .Include(s => s.Library)
+            .Include(s => s.Metadata)
+                .ThenInclude(m => m.People)
+                .ThenInclude(p => p.Person)
             .Include(s => s.Volumes)
                 .ThenInclude(v => v.Chapters)
             .AsSplitQuery()

@@ -75,6 +75,64 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
         Assert.Contains("ridibooks.com/search?q=", sideStory.RidiSearchUrl);
     }
 
+    private static ReleaseTrackerService.NlkRawDoc Doc(string title, string vol, string author, string publisher, string date) =>
+        new(title, vol, "", "", author, publisher, date, "979" + vol + publisher, "", "");
+
+    private static readonly List<ReleaseTrackerService.NlkRawDoc> SameTitleDocs =
+    [
+        Doc("마왕강림 6권", "6", "김작가 지음", "더블플러스 주식회사", "20190701"),
+        Doc("마왕강림 7권", "7", "지은이: 김작가 ; 그림: 박화가", "더블플러스 주식회사", "20190701"),
+        Doc("마왕강림 9(전자)", "9", "이작가", "영상출판미디어(주)", "20190103"),
+        Doc("마왕강림", "12", "최작가 저", "(도서출판)스카이미디어", "20140630"),
+        Doc("마왕강림", "15", "", "(도서출판)스카이미디어", "20140630"),
+    ];
+
+    [Theory]
+    [InlineData("최작가", "", "12,15")]
+    [InlineData("김작가", "", "6,7")]
+    [InlineData("박화가", "", "6,7")]
+    [InlineData("", "스카이미디어", "12,15")]
+    [InlineData("다른 표기", "영상출판미디어", "9")]
+    public void FilterDocsToSameWork_KeepsOnlyOwnedWork(string author, string publisher, string expectedVols)
+    {
+        var (docs, message) = ReleaseTrackerService.FilterDocsToSameWork("마왕강림", SameTitleDocs, [author], [publisher]);
+
+        Assert.Null(message);
+        Assert.Equal(expectedVols, string.Join(",", docs.Select(d => d.Vol)));
+    }
+
+    [Fact]
+    public void FilterDocsToSameWork_ReportsAmbiguity_WhenWorkCannotBeIdentified()
+    {
+        var (docs, message) = ReleaseTrackerService.FilterDocsToSameWork("마왕강림", SameTitleDocs, [], []);
+
+        Assert.Empty(docs);
+        Assert.Contains("3개", message);
+    }
+
+    [Fact]
+    public void FilterDocsToSameWork_KeepsAll_WhenOnlyOneWorkExists()
+    {
+        var (docs, message) = ReleaseTrackerService.FilterDocsToSameWork("마왕강림", SameTitleDocs.Take(2).ToList(), ["Kim"], []);
+
+        Assert.Null(message);
+        Assert.Equal(2, docs.Count);
+    }
+
+    [Fact]
+    public void CompareNlkDocs_CompletedSeries_IgnoresHigherVolumes()
+    {
+        var owned = new ReleaseTrackerService.OwnedVolumeSnapshot([1f, 2f, 3f, 4f, 5f], [], false, 5f, []);
+        var today = new DateTime(2026, 12, 25);
+
+        var completed = ReleaseTrackerService.CompareNlkDocsWithOwnedVolumes("마왕강림", SameTitleDocs, owned, today, isCompleted: true);
+        Assert.Empty(completed.Items);
+        Assert.Equal(5f, completed.LatestVolume);
+
+        var ongoing = ReleaseTrackerService.CompareNlkDocsWithOwnedVolumes("마왕강림", SameTitleDocs, owned, today);
+        Assert.Equal(5, ongoing.Items.Count);
+    }
+
     [Fact]
     public void ParseSyndicationXml_SupportsBothRss2AndAtomFeeds()
     {
@@ -126,6 +184,9 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
 
         var bookLib = new LibraryBuilder("소설", LibraryType.Book).Build();
         var series = new SeriesBuilder("던전밥")
+            .WithMetadata(new SeriesMetadataBuilder()
+                .WithPerson(new PersonBuilder("쿠이 료코").Build(), PersonRole.Writer)
+                .Build())
             .WithVolume(new VolumeBuilder("1")
                 .WithChapter(new ChapterBuilder("1").Build())
                 .Build())
@@ -151,11 +212,12 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
                 const string payload = """
                 {
                   "PAGE_NO": "1",
-                  "TOTAL_COUNT": "3",
+                  "TOTAL_COUNT": "4",
                   "docs": [
-                    { "TITLE": "[eBook] 던전밥 1권", "VOL": "1", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240101", "EA_ISBN": "9791111111111" },
-                    { "TITLE": "[eBook] 던전밥 2권", "VOL": "2", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240201", "EA_ISBN": "9791111111112" },
-                    { "TITLE": "[eBook] 던전밥 3권", "VOL": "3", "PUBLISHER": "소미미디어", "PUBLISH_PREDATE": "20240301", "EA_ISBN": "9791111111113" }
+                    { "TITLE": "[eBook] 던전밥 1권", "VOL": "1", "PUBLISHER": "소미미디어", "AUTHOR": "쿠이 료코 지음", "PUBLISH_PREDATE": "20240101", "EA_ISBN": "9791111111111" },
+                    { "TITLE": "[eBook] 던전밥 2권", "VOL": "2", "PUBLISHER": "소미미디어", "AUTHOR": "쿠이 료코 지음", "PUBLISH_PREDATE": "20240201", "EA_ISBN": "9791111111112" },
+                    { "TITLE": "[eBook] 던전밥 3권", "VOL": "3", "PUBLISHER": "소미미디어", "AUTHOR": "쿠이 료코 지음", "PUBLISH_PREDATE": "20240301", "EA_ISBN": "9791111111113" },
+                    { "TITLE": "[eBook] 던전밥 40권", "VOL": "40", "PUBLISHER": "타출판사", "AUTHOR": "동명이작", "PUBLISH_PREDATE": "20250301", "EA_ISBN": "9791111111140" }
                   ]
                 }
                 """;

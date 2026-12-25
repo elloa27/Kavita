@@ -62,6 +62,9 @@ public partial class ReleaseTrackerService(
     [GeneratedRegex(@"주식회사|\(주\)|㈜|\(?도서출판\)?")]
     private static partial Regex PublisherNoiseRegex();
 
+    [GeneratedRegex(@"\d\s*화\s*(?:[(\[].*)?$")]
+    private static partial Regex EpisodeNumberRegex();
+
     [GeneratedRegex(@"<[^>]+>")]
     private static partial Regex HtmlTagRegex();
 
@@ -398,6 +401,14 @@ public partial class ReleaseTrackerService(
             GetPeopleNames(series, PersonRole.Writer, PersonRole.Penciller),
             GetPeopleNames(series, PersonRole.Publisher));
         error ??= ambiguityMessage;
+
+        // Comics can legitimately run past 50 volumes and be registered in bulk, so this only applies to prose
+        if (series.Library?.Type is LibraryType.Book or LibraryType.LightNovel)
+        {
+            (sameWorkDocs, var serialMessage) = ExcludeSerialEditions(effectiveQuery, sameWorkDocs, owned.MaxNumber);
+            error ??= serialMessage;
+        }
+
         var isCompleted = series.Metadata?.PublicationStatus == PublicationStatus.Completed;
         var compared = CompareNlkDocsWithOwnedVolumes(effectiveQuery, sameWorkDocs, owned, todayKst, isCompleted);
 
@@ -719,6 +730,53 @@ public partial class ReleaseTrackerService(
             .Select(e => e.Doc)
             .ToList();
         return (kept, null);
+    }
+
+    /// <summary>
+    /// Web serials are sometimes registered one episode per "volume" by the same author as the book edition.
+    /// Drops a publisher's edition when it numbers far past the owned books and was mostly registered on a single day.
+    /// </summary>
+    public static (List<NlkRawDoc> Docs, string? Message) ExcludeSerialEditions(
+        string searchQuery, IReadOnlyList<NlkRawDoc> docs, float maxOwnedVolume)
+    {
+        const int minSerialNumber = 50;
+        const int minSerialEntries = 20;
+        const int minOwnedRatio = 5;
+
+        if (maxOwnedVolume <= 0) return (docs.ToList(), null);
+
+        if (maxOwnedVolume < minSerialNumber)
+        {
+            // Entries explicitly numbered as episodes, e.g. "12화"
+            docs = docs.Where(d => !EpisodeNumberRegex().IsMatch(d.Vol ?? string.Empty) &&
+                                   !EpisodeNumberRegex().IsMatch(d.Title ?? string.Empty)).ToList();
+        }
+
+        var normalizedQuery = NormalizeBaseTitle(searchQuery);
+        var serials = new Dictionary<string, (string Name, float Max)>();
+        foreach (var edition in docs.GroupBy(d => NormalizePublisher(d.Publisher)))
+        {
+            var numbered = edition
+                .Select(d => (Doc: d, Number: ExtractVolumeDescriptor(
+                    LeadingCategoryTagRegex().Replace(d.Title ?? string.Empty, string.Empty).Trim(),
+                    d.Vol, d.SeriesNo, normalizedQuery).VolumeNumber))
+                .Where(x => x.Number.HasValue)
+                .ToList();
+            if (numbered.Count < minSerialEntries) continue;
+
+            var max = numbered.Max(x => x.Number!.Value);
+            var largestBatch = numbered.GroupBy(x => x.Doc.PublishPredate).Max(g => g.Count());
+            if (max >= minSerialNumber && max >= maxOwnedVolume * minOwnedRatio && largestBatch * 2 >= numbered.Count)
+            {
+                serials[edition.Key] = (edition.First().Publisher.Trim(), max);
+            }
+        }
+
+        if (serials.Count == 0) return (docs.ToList(), null);
+
+        var names = string.Join(", ", serials.Values.Select(s => $"{s.Name} {FormatVolNumber(s.Max)}화"));
+        return (docs.Where(d => !serials.ContainsKey(NormalizePublisher(d.Publisher))).ToList(),
+            $"한 화씩 등록된 연재판으로 보여 신간에서 제외했습니다: {names}");
     }
 
     private static List<string> GetPeopleNames(Series series, params PersonRole[] roles)

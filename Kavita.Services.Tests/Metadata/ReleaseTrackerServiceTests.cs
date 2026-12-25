@@ -119,6 +119,35 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
         Assert.Equal(2, docs.Count);
     }
 
+    [Theory]
+    [InlineData(122, 5, true, true)] // one entry per episode, registered in bulk
+    [InlineData(122, 5, false, false)] // long series released over time
+    [InlineData(122, 100, true, false)] // the owned files are the serial itself
+    [InlineData(30, 5, true, false)] // normal back catalogue registered in bulk
+    public void ExcludeSerialEditions_DropsOnlyEpisodeEditions(int count, int maxOwned, bool sameDay, bool excluded)
+    {
+        var serial = Enumerable.Range(1, count).Select(n => Doc("마왕강림", n.ToString(), "두드리자", "(도서출판)스카이미디어",
+            sameDay ? "20140630" : new DateTime(2010, 1, 1).AddMonths(n).ToString("yyyyMMdd")));
+        var book = Doc("마왕강림 6권", "6", "두드리자", "스카이북", "20200101");
+
+        var (docs, message) = ReleaseTrackerService.ExcludeSerialEditions("마왕강림", serial.Append(book).ToList(), maxOwned);
+
+        Assert.Equal(excluded ? 1 : count + 1, docs.Count);
+        Assert.Contains(book, docs);
+        Assert.Equal(excluded, message != null);
+    }
+
+    [Fact]
+    public void ExcludeSerialEditions_DropsEntriesNumberedAsEpisodes()
+    {
+        var book = Doc("마왕강림 6권", "6", "두드리자", "스카이북", "20200101");
+        List<ReleaseTrackerService.NlkRawDoc> docs =
+            [book, Doc("마왕강림 7화", "", "두드리자", "다른곳", "20150101"), Doc("마왕강림", "8화", "두드리자", "다른곳", "20150101")];
+
+        Assert.Equal([book], ReleaseTrackerService.ExcludeSerialEditions("마왕강림", docs, 5f).Docs);
+        Assert.Equal(3, ReleaseTrackerService.ExcludeSerialEditions("마왕강림", docs, 90f).Docs.Count);
+    }
+
     [Fact]
     public void CompareNlkDocs_CompletedSeries_IgnoresHigherVolumes()
     {

@@ -148,6 +148,58 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
         Assert.Equal(3, ReleaseTrackerService.ExcludeSerialEditions("마왕강림", docs, 90f).Docs.Count);
     }
 
+    private static ReleaseTrackerService.NlkRawDoc Coded(string title, int vol, string author, string addCode, string kdc = "") =>
+        Doc(title, $"{vol}", author, "출판사", "20190101") with { AddCode = addCode, Kdc = kdc };
+
+    private static List<ReleaseTrackerService.NlkRawDoc> NovelAndComic(string novelCode, string comicCode) =>
+    [
+        ..Enumerable.Range(1, 22).Select(n => Coded("온리 센스 온라인", n, "아로하자초 지음 ; 유키상 그림", novelCode)),
+        ..Enumerable.Range(1, 6).Select(n => Coded("온리 센스 온라인", n, "아로하자초 원작 ; 하니쿠라 운 만화", comicCode)),
+    ];
+
+    [Theory]
+    [InlineData("04830", "07830", true, 6)]
+    [InlineData("04830", "07830", false, 22)]
+    [InlineData("05830", "07830", true, 6)] // the novel is an e-book, so only the names tell it apart
+    [InlineData("05830", "05830", true, 6)] // no codes at all: the artist from the series metadata decides
+    public void FilterDocsToSameFormat_SeparatesNovelAndComic(string novelCode, string comicCode, bool isComic, int expected)
+    {
+        var (docs, message) = ReleaseTrackerService.FilterDocsToSameFormat("온리 센스 온라인",
+            NovelAndComic(novelCode, comicCode), isComic, ["아로하자초", "하니쿠라 운"]);
+
+        Assert.Null(message);
+        Assert.Equal(expected, docs.Count);
+        Assert.All(docs, d => Assert.Contains(isComic ? "하니쿠라" : "유키상", d.Author));
+    }
+
+    [Theory]
+    [InlineData("소드 아트☆온라인", 3)]
+    [InlineData("소드 아트 온라인", 20)]
+    public void FilterDocsToSameFormat_TreatsTitleMarkAsDifferentWork(string query, int expected)
+    {
+        var docs = Enumerable.Range(1, 20).Select(n => Coded("소드 아트 온라인", n, "카와하라 레키", ""))
+            .Concat(Enumerable.Range(1, 3).Select(n => Coded("소드 아트☆온라인.", n, "카와하라 레키", ""))).ToList();
+
+        Assert.Equal(expected, ReleaseTrackerService.FilterDocsToSameFormat(query, docs, query.Contains('☆'), []).Docs.Count);
+    }
+
+    [Fact]
+    public void FilterDocsToSameFormat_KeepsMiscodedVolumesOfOneComic()
+    {
+        var docs = Enumerable.Range(1, 10).Select(n => Coded("던전밥", n, "쿠이 료코", n <= 5 ? "07830" : "03830")).ToList();
+        Assert.Equal(10, ReleaseTrackerService.FilterDocsToSameFormat("던전밥", docs, true, ["쿠이 료코"]).Docs.Count);
+    }
+
+    [Fact]
+    public void FilterDocsToSameFormat_ExplainsWhenOnlyTheOtherFormatExists()
+    {
+        var docs = Enumerable.Range(1, 3).Select(n => Coded("온리 센스 온라인", n, "아로하자초", "04830", "833.6")).ToList();
+        var (kept, message) = ReleaseTrackerService.FilterDocsToSameFormat("온리 센스 온라인", docs, true, []);
+
+        Assert.Empty(kept);
+        Assert.Contains("소설", message);
+    }
+
     [Fact]
     public void CompareNlkDocs_CompletedSeries_IgnoresHigherVolumes()
     {

@@ -65,6 +65,22 @@ public partial class ReleaseTrackerService(
     [GeneratedRegex(@"\d\s*화\s*(?:[(\[].*)?$")]
     private static partial Regex EpisodeNumberRegex();
 
+    /// <summary>Decorative marks that publishers use to tell a spin-off apart from the main title</summary>
+    [GeneratedRegex(@"[☆★♡♥♪♬◎○●◇◆△▲※†]")]
+    private static partial Regex TitleMarkRegex();
+
+    [GeneratedRegex(@"[\[(]\s*(?:코믹스?|만화|웹툰)\s*[\])]")]
+    private static partial Regex ComicTagRegex();
+
+    [GeneratedRegex(@"[\[(]\s*(?:소설|웹소설|라이트\s*노벨|라노벨)\s*[\])]")]
+    private static partial Regex ProseTagRegex();
+
+    [GeneratedRegex(@"만화|코믹|웹툰|comic|manga|manhwa|webtoon", RegexOptions.IgnoreCase)]
+    private static partial Regex ComicLibraryNameRegex();
+
+    [GeneratedRegex(@"소설|노벨|라노벨|novel", RegexOptions.IgnoreCase)]
+    private static partial Regex ProseLibraryNameRegex();
+
     [GeneratedRegex(@"<[^>]+>")]
     private static partial Regex HtmlTagRegex();
 
@@ -397,13 +413,17 @@ public partial class ReleaseTrackerService(
 
         var (docs, error) = await FetchNlkDocsCachedAsync(apiKey, effectiveQuery, includePaperBooks, forceRefresh, ct);
         var todayKst = DateTime.UtcNow.AddHours(9).Date;
-        var (sameWorkDocs, ambiguityMessage) = FilterDocsToSameWork(effectiveQuery, docs,
-            GetPeopleNames(series, PersonRole.Writer, PersonRole.Penciller),
+        var isComic = IsComicLibrary(series.Library);
+        var creators = GetPeopleNames(series, PersonRole.Writer, PersonRole.Penciller);
+        var (sameFormatDocs, formatMessage) = FilterDocsToSameFormat(effectiveQuery, docs, isComic, creators);
+        error ??= formatMessage;
+        var (sameWorkDocs, ambiguityMessage) = FilterDocsToSameWork(effectiveQuery, sameFormatDocs,
+            creators,
             GetPeopleNames(series, PersonRole.Publisher));
         error ??= ambiguityMessage;
 
         // Comics can legitimately run past 50 volumes and be registered in bulk, so this only applies to prose
-        if (series.Library?.Type is LibraryType.Book or LibraryType.LightNovel)
+        if (!isComic)
         {
             (sameWorkDocs, var serialMessage) = ExcludeSerialEditions(effectiveQuery, sameWorkDocs, owned.MaxNumber);
             error ??= serialMessage;
@@ -519,7 +539,9 @@ public partial class ReleaseTrackerService(
                     PublishPredate: TryGetString(item, "PUBLISH_PREDATE") ?? TryGetString(item, "REAL_PUBLISH_DATE") ?? TryGetString(item, "INPUT_DATE") ?? string.Empty,
                     EaIsbn: TryGetString(item, "EA_ISBN") ?? string.Empty,
                     SetIsbn: TryGetString(item, "SET_ISBN") ?? string.Empty,
-                    Form: TryGetString(item, "FORM") ?? string.Empty));
+                    Form: TryGetString(item, "FORM") ?? string.Empty,
+                    AddCode: TryGetString(item, "EA_ADD_CODE") ?? string.Empty,
+                    Kdc: TryGetString(item, "KDC") ?? string.Empty));
             }
         }
 
@@ -669,6 +691,117 @@ public partial class ReleaseTrackerService(
         }
 
         return (items, latestVol);
+    }
+
+    private static bool IsComicLibrary(Library? library)
+    {
+        // The name says more than the type: comics are often kept in a Book library and the other way round
+        var name = library?.Name ?? string.Empty;
+        var namedComic = ComicLibraryNameRegex().IsMatch(name);
+        if (namedComic != ProseLibraryNameRegex().IsMatch(name)) return namedComic;
+        return library?.Type is LibraryType.Manga or LibraryType.Comic or LibraryType.ComicVine or LibraryType.Image;
+    }
+
+    /// <summary>
+    /// A novel and its comic adaptation usually share both the title and the original author. Keeps the documents
+    /// that match the format of the library, using title marks, KDC, the ISBN add-on code and the credited names.
+    /// </summary>
+    public static (List<NlkRawDoc> Docs, string? Message) FilterDocsToSameFormat(
+        string searchQuery, IReadOnlyList<NlkRawDoc> docs, bool isComic, IReadOnlyCollection<string> ownedCreators)
+    {
+        const int minSharedVolumes = 2;
+
+        var normalizedQuery = NormalizeBaseTitle(searchQuery);
+        if (string.IsNullOrEmpty(normalizedQuery)) return ([], null);
+
+        string CleanTitle(NlkRawDoc d) => LeadingCategoryTagRegex().Replace(d.Title ?? string.Empty, string.Empty).Trim();
+
+        var matching = docs.Where(d => DoesDocMatchSeriesTitle(normalizedQuery, CleanTitle(d), d.SeriesTitle)).ToList();
+
+        // "소드 아트☆온라인" and "소드 아트 온라인" are different works. Ignored when no document is written like the series
+        var hasMark = TitleMarkRegex().IsMatch(searchQuery);
+        var sameMark = matching.Where(d => TitleMarkRegex().IsMatch($"{d.Title} {d.SeriesTitle}") == hasMark).ToList();
+        if (sameMark.Count > 0) matching = sameMark;
+
+        var entries = matching.Select(d =>
+        {
+            var (kind, certain) = DetectComic(d);
+            return new FormatEntry(d, ExtractAuthorNames(d.Author),
+                ExtractVolumeDescriptor(CleanTitle(d), d.Vol, d.SeriesNo, normalizedQuery).VolumeNumber)
+            {
+                IsComic = kind,
+                IsCertain = certain,
+            };
+        }).ToList();
+
+        static int SharedVolumes(IEnumerable<FormatEntry> a, IEnumerable<FormatEntry> b) =>
+            a.Where(e => e.Volume.HasValue).Select(e => e.Volume).Intersect(b.Select(e => e.Volume)).Count();
+
+        // E-books carry no format in their code. An owned creator credited on only one of two overlapping runs is the artist
+        if (isComic && entries.All(e => e.IsComic != true))
+        {
+            foreach (var name in ownedCreators.SelectMany(ExtractAuthorNames))
+            {
+                var credited = entries.Where(e => e.Authors.Contains(name)).ToList();
+                var others = entries.Where(e => e.Authors.Count > 0 && !e.Authors.Contains(name)).ToList();
+                if (credited.Count == 0 || SharedVolumes(credited, others) < minSharedVolumes) continue;
+                // The original author is credited on both, so this name has to come with somebody the others share
+                if (!others.Any(o => credited.Any(c => c.Authors.Overlaps(o.Authors)))) continue;
+                foreach (var e in credited.Where(e => !e.IsCertain)) e.IsComic = true;
+            }
+        }
+
+        var comics = entries.Where(e => e.IsComic == true).ToList();
+        var comicNames = comics.SelectMany(e => e.Authors).ToHashSet();
+        var proseNames = entries.Where(e => e.IsComic == false).SelectMany(e => e.Authors).ToHashSet();
+        var onlyComicNames = comicNames.Except(proseNames).ToHashSet();
+        var onlyProseNames = proseNames.Except(comicNames).ToHashSet();
+
+        // The artist is the comic's name that is missing from another run with the same volume numbers
+        var artistNames = comicNames.Where(name => SharedVolumes(comics,
+            entries.Where(e => e.IsComic != true && e.Authors.Count > 0 && !e.Authors.Contains(name))) >= minSharedVolumes).ToHashSet();
+        var comicsAlwaysNameArtist = artistNames.Count > 0 && comics.All(e => e.Authors.Overlaps(artistNames));
+
+        foreach (var e in entries.Where(e => !e.IsCertain && e.IsComic != true && e.Authors.Count > 0))
+        {
+            if (e.Authors.Overlaps(artistNames)) e.IsComic = true;
+            else if (e.Authors.Overlaps(onlyProseNames)) e.IsComic = false;
+            else if (comicsAlwaysNameArtist && e.Authors.Overlaps(comicNames)) e.IsComic = false;
+        }
+
+        var wanted = entries.Where(e => e.IsComic == isComic).ToList();
+        var unwanted = entries.Where(e => e.IsComic == !isComic).ToList();
+        // Codes are sometimes wrong for a few volumes of one work. Two works overlap in volumes or differ in names
+        var twoWorks = wanted.Count > 0 && (SharedVolumes(wanted, unwanted) >= minSharedVolumes ||
+                                            (onlyComicNames.Count > 0 && onlyProseNames.Count > 0));
+
+        var kept = entries.Where(e => e.IsComic != !isComic || (!e.IsCertain && !twoWorks)).Select(e => e.Doc).ToList();
+        var message = kept.Count == 0 && entries.Count > 0
+            ? $"같은 제목의 {(isComic ? "소설" : "만화")}만 검색되어 신간에서 제외했습니다."
+            : null;
+        return (kept, message);
+    }
+
+    /// <summary>Returns null when the record does not say. Only a title tag, KDC and the comic code are certain.</summary>
+    private static (bool? IsComic, bool IsCertain) DetectComic(NlkRawDoc doc)
+    {
+        if (ComicTagRegex().IsMatch(doc.Title ?? string.Empty)) return (true, true);
+        if (ProseTagRegex().IsMatch(doc.Title ?? string.Empty)) return (false, true);
+
+        var kdc = (doc.Kdc ?? string.Empty).Trim();
+        if (kdc.StartsWith("657", StringComparison.Ordinal)) return (true, true);
+
+        // Second digit of the ISBN add-on code: 7 = comics and picture books, 0/2/3/4 = book sizes and series, 5 = e-book
+        var code = (doc.AddCode ?? string.Empty).Trim();
+        if (code.Length == 5 && code[1] == '7') return (true, true);
+        if (kdc.StartsWith('8')) return (false, true);
+        return code.Length == 5 && code[1] is ('0' or '2' or '3' or '4') ? (false, false) : (null, false);
+    }
+
+    private sealed record FormatEntry(NlkRawDoc Doc, HashSet<string> Authors, float? Volume)
+    {
+        public bool? IsComic { get; set; }
+        public bool IsCertain { get; init; }
     }
 
     /// <summary>
@@ -1371,7 +1504,9 @@ public partial class ReleaseTrackerService(
         string PublishPredate,
         string EaIsbn,
         string SetIsbn,
-        string Form);
+        string Form,
+        string AddCode = "",
+        string Kdc = "");
 
     public sealed record RawSyndicationItem(
         string Title,

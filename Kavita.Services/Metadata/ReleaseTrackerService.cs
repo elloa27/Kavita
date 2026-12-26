@@ -60,7 +60,7 @@ public partial class ReleaseTrackerService(
     private static partial Regex AuthorSeparatorRegex();
 
     /// <summary>Role words that stand alone or trail a name, e.g. "지은이: 홍길동", "홍길동 지음"</summary>
-    [GeneratedRegex(@"(?:^|\s+)(?<role>지은이|지음|글쓴이|글작가|글\s*그림|글|그림작가|그림|그린이|저자|저|원작자|원작|작가|만화가|만화|작화가|작화|각색|삽화가|삽화|일러스트레이터|일러스트|옮긴이|옮김|번역가|번역자|번역|역자|역|편집자|편집|편저자|편저|엮은이|엮음|감수자|감수|디자인|기획|외)\s*$")]
+    [GeneratedRegex(@"(?:^|\s+)(?<role>캐릭터\s*(?:원안|디자인|일러스트)|원안|지은이|지음|글쓴이|글작가|글\s*그림|글|그림작가|그림|그린이|저자|저|원작자|원작|작가|만화가|만화|작화가|작화|각색|삽화가|삽화|일러스트레이터|일러스트|옮긴이|옮김|번역가|번역자|번역|역자|역|편집자|편집|편저자|편저|엮은이|엮음|감수자|감수|디자인|기획|외)\s*$")]
     private static partial Regex AuthorRoleRegex();
 
     /// <summary>People who can work on unrelated titles and say nothing about which work a record is</summary>
@@ -69,6 +69,14 @@ public partial class ReleaseTrackerService(
 
     [GeneratedRegex(@"그림|그린|삽화|일러스트|작화|만화")]
     private static partial Regex ArtRoleRegex();
+
+    /// <summary>Only novels credit an illustrator. "삽화가(그림작가)" is a catch-all label that e-book comics use as well</summary>
+    [GeneratedRegex(@"^(?:일러스트|삽화)(?!.*그림)")]
+    private static partial Regex IllustratorRoleRegex();
+
+    /// <summary>The novel's illustrator credited on the comic for the character designs</summary>
+    [GeneratedRegex(@"캐릭터|원안")]
+    private static partial Regex CharacterRoleRegex();
 
     [GeneratedRegex(@"작화|만화")]
     private static partial Regex ComicRoleRegex();
@@ -755,7 +763,7 @@ public partial class ReleaseTrackerService(
         static int SharedVolumes(IEnumerable<FormatEntry> a, IEnumerable<FormatEntry> b) =>
             a.Where(e => e.Volume.HasValue).Select(e => e.Volume).Intersect(b.Select(e => e.Volume)).Count();
 
-        DetectComicsByCredits(entries, ownedCreators.SelectMany(ExtractAuthorNames).ToHashSet());
+        DetectFormatByCredits(entries, isComic ? [] : ownedCreators.SelectMany(ExtractAuthorNames).ToHashSet());
 
         // E-books carry no format in their code. An owned creator credited on only one of two overlapping runs is the artist
         if (isComic && entries.All(e => e.IsComic != true))
@@ -803,29 +811,49 @@ public partial class ReleaseTrackerService(
     }
 
     /// <summary>
-    /// An original author plus an artist, with nobody credited for the text, is an adaptation. The artist then also
-    /// identifies the volumes where the same original author is entered as a plain author.
+    /// Tells the formats apart by who is credited. A writer plus an illustrator is a novel. A comic artist, or an original
+    /// author plus an artist with nobody credited for the text, is a comic. The artists found this way then identify the
+    /// volumes with incomplete credits.
     /// </summary>
-    private static void DetectComicsByCredits(List<FormatEntry> entries, HashSet<string> ownedCreators)
+    private static void DetectFormatByCredits(List<FormatEntry> entries, HashSet<string> ownedNovelCreators)
     {
-        var knownArtists = entries.Where(e => e.IsComic == false).SelectMany(e => e.Artists).Concat(ownedCreators).ToHashSet();
-        var comicArtists = new HashSet<string>();
+        static void Mark(FormatEntry e, bool isComic)
+        {
+            e.IsComic = isComic;
+            e.IsCertain = true;
+        }
+
+        foreach (var e in entries.Where(e => !e.IsCertain && !e.Roles.Any(r => r.Contains("원작") || ComicRoleRegex().IsMatch(r))))
+        {
+            if (e.Roles.Any(r => TextRoleRegex().IsMatch(r)) && e.Roles.Any(r => IllustratorRoleRegex().IsMatch(r))) Mark(e, false);
+        }
+
+        var novelArtists = entries.Where(e => e.IsComic == false).SelectMany(e => e.Artists).Concat(ownedNovelCreators).ToHashSet();
         foreach (var e in entries.Where(e => !e.IsCertain && e.Artists.Count > 0))
         {
             var isAdaptation = e.IsComic == null && e.Roles.Any(r => r.Contains("원작")) &&
-                               !e.Roles.Any(r => TextRoleRegex().IsMatch(r)) && !e.Artists.Overlaps(knownArtists);
-            if (!isAdaptation && !e.Roles.Any(r => ComicRoleRegex().IsMatch(r))) continue;
-
-            e.IsComic = true;
-            e.IsCertain = true;
-            comicArtists.UnionWith(e.Artists);
+                               !e.Roles.Any(r => TextRoleRegex().IsMatch(r)) && !e.Artists.Overlaps(novelArtists);
+            if (isAdaptation || e.Roles.Any(r => ComicRoleRegex().IsMatch(r))) Mark(e, true);
         }
 
-        comicArtists.ExceptWith(knownArtists);
-        foreach (var e in entries.Where(e => e.IsComic == null && e.Artists.Overlaps(comicArtists)))
+        var comicArtists = entries.Where(e => e is { IsComic: true, IsCertain: true }).SelectMany(e => e.Artists).ToHashSet();
+        comicArtists.ExceptWith(novelArtists);
+
+        var novels = entries.Where(e => e is { IsComic: false, IsCertain: true }).ToList();
+        var novelIllustrators = novels.SelectMany(e => e.Artists).Except(comicArtists).ToHashSet();
+        var novelNames = novels.SelectMany(e => e.Authors).ToHashSet();
+
+        foreach (var e in entries.Where(e => !e.IsCertain && e.Authors.Count > 0))
         {
-            e.IsComic = true;
-            e.IsCertain = true;
+            // The comic artist goes first: the comic may credit the novel's illustrator too
+            if (e.Authors.Overlaps(comicArtists))
+            {
+                if (e.IsComic == null) Mark(e, true);
+            }
+            else if (e.Authors.Overlaps(novelIllustrators) || e.Authors.IsSubsetOf(novelNames))
+            {
+                Mark(e, false);
+            }
         }
     }
 
@@ -851,7 +879,7 @@ public partial class ReleaseTrackerService(
         public bool IsCertain { get; set; }
         public List<string> Roles { get; } = ParseCredits(Doc.Author).Select(c => c.Role).Where(r => r.Length > 0).ToList();
         public HashSet<string> Artists { get; } = ParseCredits(Doc.Author)
-            .Where(c => ArtRoleRegex().IsMatch(c.Role)).Select(c => c.Name).ToHashSet();
+            .Where(c => ArtRoleRegex().IsMatch(c.Role) && !CharacterRoleRegex().IsMatch(c.Role)).Select(c => c.Name).ToHashSet();
     }
 
     /// <summary>
@@ -983,8 +1011,8 @@ public partial class ReleaseTrackerService(
         {
             var colon = segment.IndexOf(':');
             var label = colon > 0 ? segment[..colon].Trim() : string.Empty;
-            // "삽화가(그림작가)" is a single label
-            var hasLabel = label.Length > 0 && AuthorSeparatorRegex().Split(label).Any(l => AuthorRoleRegex().IsMatch(l));
+            // Whatever stands before the colon is a label, also when the role is not a known one
+            var hasLabel = label.Length > 0;
 
             foreach (var part in AuthorSeparatorRegex().Split(hasLabel ? segment[(colon + 1)..] : segment))
             {

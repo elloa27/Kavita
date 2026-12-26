@@ -247,6 +247,40 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
         Assert.Equal("6", kept.Vol);
     }
 
+    // Credits as the NLK returns them, collected from real records
+    [Theory]
+    [InlineData("아로하자초 지음 ;유키상 일러스트 ;한신남 옮김", "04830", false)]
+    [InlineData("아로하자초 지음 ;유키상 일러스트 ;천선필 옮김", "", false)]
+    [InlineData("저자: 류센 히로츠구 ;일러스트: 후지 초코 ;옮긴이: 정대식", "", false)]
+    [InlineData("류센 히로츠구 저자 ;후지 초코 일러스트 ;정대식 옮김", "", false)]
+    [InlineData("만화: 스에미츠 짓카 ;원작: 류센 히로츠구 ;캐릭터원안: 후지 초코 ;옮긴이: 정우주", "", true)]
+    [InlineData("원작자 : 야나기노 카나타;삽화가(그림작가) : 오쿠바시 무츠미;", "05830", true)]
+    public void FilterDocsToSameFormat_RecognisesFormatFromCreditsAlone(string author, string code, bool isComic)
+    {
+        var docs = new[] { Coded("어떤 작품", 9, author, code) };
+
+        Assert.Single(ReleaseTrackerService.FilterDocsToSameFormat("어떤 작품", docs, isComic, []).Docs);
+        Assert.Empty(ReleaseTrackerService.FilterDocsToSameFormat("어떤 작품", docs, !isComic, []).Docs);
+    }
+
+    [Theory]
+    [InlineData(true, "9")]
+    [InlineData(false, "10,11,12")]
+    public void FilterDocsToSameFormat_SeparatesSageSeries(bool isComic, string expectedVols)
+    {
+        const string title = "현자의 제자를 자칭하는 현자";
+        List<ReleaseTrackerService.NlkRawDoc> docs =
+        [
+            Coded(title, 9, "만화: 스에미츠 짓카 ;원작: 류센 히로츠구 ;캐릭터원안: 후지 초코 ;옮긴이: 정우주", ""),
+            Coded(title, 10, "저자 : 류센 히로츠구 ;저자 : 후지 초코 ;저자 : 정대식;", "05830"),
+            Coded(title, 11, "류센 히로츠구 지음 ;후지 초코 일러스트 ;정대식 옮김", ""),
+            Coded(title, 12, "저자: 류센 히로츠구 ;일러스트: 후지 초코 ;옮긴이: 정대식", ""),
+        ];
+
+        var kept = ReleaseTrackerService.FilterDocsToSameFormat(title, docs, isComic, ["류센 히로츠구", "스에미츠 짓카"]).Docs;
+        Assert.Equal(expectedVols, string.Join(",", kept.Select(d => d.Vol)));
+    }
+
     [Fact]
     public void CompareNlkDocs_CompletedSeries_IgnoresHigherVolumes()
     {

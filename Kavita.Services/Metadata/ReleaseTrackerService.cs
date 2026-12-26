@@ -52,12 +52,29 @@ public partial class ReleaseTrackerService(
     [GeneratedRegex(@"^\s*제?\s*(\d+(?:\.\d+)?)\s*(?:권|편|화|호)?\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex PureVolumeFieldRegex();
 
-    [GeneratedRegex(@"[,;:/|&·ㆍ()\[\]<>]")]
+    /// <summary>Splits credits such as "원작자 : A;삽화가(그림작가) : B;" or "지은이: A, 그린이: B" into one segment per role</summary>
+    [GeneratedRegex(@"[;/|]|,(?=[^,;:]*:)")]
+    private static partial Regex CreditSegmentRegex();
+
+    [GeneratedRegex(@"[,:&·ㆍ()\[\]<>]")]
     private static partial Regex AuthorSeparatorRegex();
 
     /// <summary>Role words that stand alone or trail a name, e.g. "지은이: 홍길동", "홍길동 지음"</summary>
-    [GeneratedRegex(@"(?:^|\s+)(?:지은이|지음|글쓴이|글\s*그림|글|그림|그린이|저자|저|원작자|원작|작가|만화|삽화|일러스트|옮긴이|옮김|번역|역자|역|외)\s*$")]
+    [GeneratedRegex(@"(?:^|\s+)(?<role>지은이|지음|글쓴이|글작가|글\s*그림|글|그림작가|그림|그린이|저자|저|원작자|원작|작가|만화가|만화|작화가|작화|각색|삽화가|삽화|일러스트레이터|일러스트|옮긴이|옮김|번역가|번역자|번역|역자|역|편집자|편집|편저자|편저|엮은이|엮음|감수자|감수|디자인|기획|외)\s*$")]
     private static partial Regex AuthorRoleRegex();
+
+    /// <summary>People who can work on unrelated titles and say nothing about which work a record is</summary>
+    [GeneratedRegex(@"옮|역|편집|편저|엮|감수|디자인|기획")]
+    private static partial Regex SupportRoleRegex();
+
+    [GeneratedRegex(@"그림|그린|삽화|일러스트|작화|만화")]
+    private static partial Regex ArtRoleRegex();
+
+    [GeneratedRegex(@"작화|만화")]
+    private static partial Regex ComicRoleRegex();
+
+    [GeneratedRegex(@"^(?:저|지은이|지음|글|작가)")]
+    private static partial Regex TextRoleRegex();
 
     [GeneratedRegex(@"주식회사|\(주\)|㈜|\(?도서출판\)?")]
     private static partial Regex PublisherNoiseRegex();
@@ -415,7 +432,8 @@ public partial class ReleaseTrackerService(
         var todayKst = DateTime.UtcNow.AddHours(9).Date;
         var isComic = IsComicLibrary(series.Library);
         var creators = GetPeopleNames(series, PersonRole.Writer, PersonRole.Penciller);
-        var (sameFormatDocs, formatMessage) = FilterDocsToSameFormat(effectiveQuery, docs, isComic, creators);
+        var (sameFormatDocs, formatMessage) = FilterDocsToSameFormat(effectiveQuery, docs, isComic,
+            isComic ? creators : [..creators, ..GetPeopleNames(series, PersonRole.CoverArtist, PersonRole.Inker, PersonRole.Colorist)]);
         error ??= formatMessage;
         var (sameWorkDocs, ambiguityMessage) = FilterDocsToSameWork(effectiveQuery, sameFormatDocs,
             creators,
@@ -737,6 +755,8 @@ public partial class ReleaseTrackerService(
         static int SharedVolumes(IEnumerable<FormatEntry> a, IEnumerable<FormatEntry> b) =>
             a.Where(e => e.Volume.HasValue).Select(e => e.Volume).Intersect(b.Select(e => e.Volume)).Count();
 
+        DetectComicsByCredits(entries, ownedCreators.SelectMany(ExtractAuthorNames).ToHashSet());
+
         // E-books carry no format in their code. An owned creator credited on only one of two overlapping runs is the artist
         if (isComic && entries.All(e => e.IsComic != true))
         {
@@ -782,6 +802,33 @@ public partial class ReleaseTrackerService(
         return (kept, message);
     }
 
+    /// <summary>
+    /// An original author plus an artist, with nobody credited for the text, is an adaptation. The artist then also
+    /// identifies the volumes where the same original author is entered as a plain author.
+    /// </summary>
+    private static void DetectComicsByCredits(List<FormatEntry> entries, HashSet<string> ownedCreators)
+    {
+        var knownArtists = entries.Where(e => e.IsComic == false).SelectMany(e => e.Artists).Concat(ownedCreators).ToHashSet();
+        var comicArtists = new HashSet<string>();
+        foreach (var e in entries.Where(e => !e.IsCertain && e.Artists.Count > 0))
+        {
+            var isAdaptation = e.IsComic == null && e.Roles.Any(r => r.Contains("원작")) &&
+                               !e.Roles.Any(r => TextRoleRegex().IsMatch(r)) && !e.Artists.Overlaps(knownArtists);
+            if (!isAdaptation && !e.Roles.Any(r => ComicRoleRegex().IsMatch(r))) continue;
+
+            e.IsComic = true;
+            e.IsCertain = true;
+            comicArtists.UnionWith(e.Artists);
+        }
+
+        comicArtists.ExceptWith(knownArtists);
+        foreach (var e in entries.Where(e => e.IsComic == null && e.Artists.Overlaps(comicArtists)))
+        {
+            e.IsComic = true;
+            e.IsCertain = true;
+        }
+    }
+
     /// <summary>Returns null when the record does not say. Only a title tag, KDC and the comic code are certain.</summary>
     private static (bool? IsComic, bool IsCertain) DetectComic(NlkRawDoc doc)
     {
@@ -801,7 +848,10 @@ public partial class ReleaseTrackerService(
     private sealed record FormatEntry(NlkRawDoc Doc, HashSet<string> Authors, float? Volume)
     {
         public bool? IsComic { get; set; }
-        public bool IsCertain { get; init; }
+        public bool IsCertain { get; set; }
+        public List<string> Roles { get; } = ParseCredits(Doc.Author).Select(c => c.Role).Where(r => r.Length > 0).ToList();
+        public HashSet<string> Artists { get; } = ParseCredits(Doc.Author)
+            .Where(c => ArtRoleRegex().IsMatch(c.Role)).Select(c => c.Name).ToHashSet();
     }
 
     /// <summary>
@@ -922,10 +972,43 @@ public partial class ReleaseTrackerService(
 
     private static HashSet<string> ExtractAuthorNames(string? raw)
     {
-        return AuthorSeparatorRegex().Split(raw ?? string.Empty)
-            .Select(part => NormalizeBaseTitle(AuthorRoleRegex().Replace(part.Trim(), string.Empty)))
-            .Where(name => name.Length > 0 && name is not ("미상" or "작자미상" or "저자미상" or "편집부"))
-            .ToHashSet();
+        return ParseCredits(raw).Where(c => !SupportRoleRegex().IsMatch(c.Role)).Select(c => c.Name).ToHashSet();
+    }
+
+    /// <summary>Reads the free-form author field into normalized names with their role. The role is empty when not given.</summary>
+    private static List<(string Role, string Name)> ParseCredits(string? raw)
+    {
+        var credits = new List<(string Role, string Name)>();
+        foreach (var segment in CreditSegmentRegex().Split(raw ?? string.Empty))
+        {
+            var colon = segment.IndexOf(':');
+            var label = colon > 0 ? segment[..colon].Trim() : string.Empty;
+            // "삽화가(그림작가)" is a single label
+            var hasLabel = label.Length > 0 && AuthorSeparatorRegex().Split(label).Any(l => AuthorRoleRegex().IsMatch(l));
+
+            foreach (var part in AuthorSeparatorRegex().Split(hasLabel ? segment[(colon + 1)..] : segment))
+            {
+                var trailing = AuthorRoleRegex().Match(part.Trim());
+                var name = NormalizeBaseTitle(AuthorRoleRegex().Replace(part.Trim(), string.Empty));
+                var role = hasLabel ? label : trailing.Groups["role"].Value;
+
+                if (name.Length == 0)
+                {
+                    // "홍길동 (지은이)": the role belongs to the name before it
+                    if (trailing.Success && !hasLabel && credits.Count > 0 && credits[^1].Role.Length == 0)
+                    {
+                        credits[^1] = (role, credits[^1].Name);
+                    }
+
+                    continue;
+                }
+
+                if (name is "미상" or "작자미상" or "저자미상" or "편집부") continue;
+                credits.Add((role, name));
+            }
+        }
+
+        return credits;
     }
 
     private static string NormalizePublisher(string? raw)

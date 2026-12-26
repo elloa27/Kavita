@@ -200,6 +200,53 @@ public class ReleaseTrackerServiceTests(ITestOutputHelper testOutputHelper) : Ab
         Assert.Contains("소설", message);
     }
 
+    private const string PaladinComicArtist = "삽화가(그림작가) : 오쿠바시 무츠미;";
+
+    // Credits exactly as the NLK returns them: the comic switches from 원작자 to 저자 at volume 9
+    private static IEnumerable<ReleaseTrackerService.NlkRawDoc> PaladinComic() => Enumerable.Range(1, 15).Select(n =>
+        Coded($"변경의 팔라딘 {n}권", n, (n < 9 ? "원작자" : "저자") + " : 야나기노 카나타;" + PaladinComicArtist, "05830"));
+
+    private static IEnumerable<ReleaseTrackerService.NlkRawDoc> PaladinNovel() => Enumerable.Range(1, 5).Select(n =>
+        Coded($"변경의 팔라딘 {n}", n, "저자 : 야나기노 카나타;삽화가(그림작가) : 린 쿠스사가;번역자 : 김역자;", "05830"));
+
+    [Fact]
+    public void FilterDocsToSameFormat_ReadsLabelledCredits()
+    {
+        var both = PaladinComic().Concat(PaladinNovel()).ToList();
+
+        var novel = ReleaseTrackerService.FilterDocsToSameFormat("변경의 팔라딘", both, false, ["야나기노 카나타"]);
+        Assert.Equal(5, novel.Docs.Count);
+        Assert.All(novel.Docs, d => Assert.Contains("린 쿠스사가", d.Author));
+
+        var comic = ReleaseTrackerService.FilterDocsToSameFormat("변경의 팔라딘", both, true, ["야나기노 카나타"]);
+        Assert.Equal(15, comic.Docs.Count);
+        Assert.All(comic.Docs, d => Assert.Contains("오쿠바시", d.Author));
+
+        var onlyComic = ReleaseTrackerService.FilterDocsToSameFormat("변경의 팔라딘", PaladinComic().ToList(), false, ["야나기노 카나타"]);
+        Assert.Empty(onlyComic.Docs);
+        Assert.Contains("만화", onlyComic.Message);
+    }
+
+    [Fact]
+    public void FilterDocsToSameFormat_KeepsNovel_WhenOwnedIllustratorIsCredited()
+    {
+        var docs = Enumerable.Range(1, 5).Select(n =>
+            Coded("어떤 소설", n, "원작자 : 김작가;삽화가(그림작가) : 이화가;", "05830")).ToList();
+        Assert.Equal(5, ReleaseTrackerService.FilterDocsToSameFormat("어떤 소설", docs, false, ["이화가"]).Docs.Count);
+    }
+
+    [Fact]
+    public void FilterDocsToSameWork_DoesNotLinkWorksThroughRoleLabelsOrTranslator()
+    {
+        List<ReleaseTrackerService.NlkRawDoc> docs =
+        [
+            Doc("마왕강림", "6", "저자 : 두드리자;삽화가(그림작가) : 박화가;번역자 : 김역자;", "가", "20190101"),
+            Doc("마왕강림", "7", "저자 : 레엘;삽화가(그림작가) : 이화가;번역자 : 김역자;", "나", "20190101"),
+        ];
+        var kept = Assert.Single(ReleaseTrackerService.FilterDocsToSameWork("마왕강림", docs, ["두드리자"], []).Docs);
+        Assert.Equal("6", kept.Vol);
+    }
+
     [Fact]
     public void CompareNlkDocs_CompletedSeries_IgnoresHigherVolumes()
     {
